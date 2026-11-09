@@ -41,3 +41,9 @@ htmlcov/
 # Temporary files
 *.tmp
 *.bak
+
+# Reference documents (contain contact details) and local research data
+Documents/
+data/
+tests/
+evals/
