@@ -47,3 +47,7 @@ Documents/
 data/
 tests/
 evals/
+# Cloud credentials (service-account key files)
+credentials/
+gen-lang-client-*.json
+*service-account*.json

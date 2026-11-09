@@ -1,77 +1,56 @@
-"""All model calls live here, so the provider can be swapped without touching the pipeline."""
+"""The pipeline's single doorway to a language model.
 
-from functools import cache
+The rest of the code calls only these, and never needs to know which provider is in use:
+
+    structured(system, prompt, schema)  ->  an instance of schema (a Pydantic model)
+    web_search(system, prompt, domains, max_uses)  ->  [{"url": ..., "title": ...}, ...]
+    check_credentials()  ->  a setup problem to show the user, or None
+
+Which model answers is set by config.MODEL (AIM4SCALE_MODEL, or --model on the command line).
+The provider is worked out from the model name; see providers/__init__.py.
+"""
+
+from types import ModuleType
 from typing import TypeVar
 
-import anthropic
 from pydantic import BaseModel
 
 from aim4scale import config
+from aim4scale.providers import provider_for
+from aim4scale.providers.base import LLMError
+
+__all__ = ["LLMError", "check_credentials", "current_provider", "structured", "web_search"]
 
 T = TypeVar("T", bound=BaseModel)
 
-MAX_TOKENS = 64000
-MAX_CONTINUATIONS = 5
-EFFORT = "high"
-# Disease and pathogen topics can trip safety classifiers; this retries on a fallback model.
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+def current_provider() -> ModuleType:
+    """The provider module for the configured model. Read on every call, so --model applies."""
+    return provider_for(config.MODEL, config.PROVIDER)
 
 
-class LLMError(Exception):
-    """The model declined, or returned nothing usable."""
-
-
-@cache
-def client() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
-
-
-def _call(system: str, messages: list, **kwargs):
-    with client().beta.messages.stream(
-        model=config.MODEL,
-        max_tokens=MAX_TOKENS,
-        system=system,
-        messages=messages,
-        output_config={"effort": EFFORT},
-        betas=[FALLBACK_BETA],
-        fallbacks="default",
-        **kwargs,
-    ) as stream:
-        message = stream.get_final_message()
-    if message.stop_reason == "refusal":
-        raise LLMError(f"Model declined: {message.stop_details}")
-    return message
+def check_credentials() -> str | None:
+    """Return a setup problem for the configured provider, or None if ready."""
+    try:
+        return current_provider().check_credentials()
+    except ValueError as e:
+        return str(e)
 
 
 def structured(system: str, prompt: str, schema: type[T]) -> T:
-    """One call that must return an instance of schema."""
-    message = _call(system, [{"role": "user", "content": prompt}], output_format=schema)
-    if message.stop_reason == "max_tokens":
-        raise LLMError("Response hit the token limit")
-    if message.parsed_output is None:
-        raise LLMError(f"No structured output (stop reason: {message.stop_reason})")
-    return message.parsed_output
+    """Ask once and get back an instance of schema.
+
+    Raises:
+        LLMError: if the model declined, the API failed, or the reply was unusable.
+    """
+    return current_provider().structured(system, prompt, schema)
 
 
 def web_search(system: str, prompt: str, domains: list[str] | None, max_uses: int) -> list[dict]:
-    """Let the model run searches, and return the results the search engine actually gave it.
+    """Let the model search the web, and return the results it actually got.
 
-    URLs come from the tool result blocks, never the model's text, so none can be made up.
+    Args:
+        domains: Restrict to these sites (e.g. ["adb.org"]), or None for the open web.
+        max_uses: Most searches to run, where the provider supports a cap.
     """
-    tool = {"type": "web_search_20260209", "name": "web_search", "max_uses": max_uses}
-    if domains:
-        tool["allowed_domains"] = domains
-
-    messages: list = [{"role": "user", "content": prompt}]
-    results: dict[str, dict] = {}
-    for _ in range(MAX_CONTINUATIONS):
-        message = _call(system, messages, tools=[tool])
-        for block in message.content:
-            # A failed search returns one error object here instead of a list.
-            if block.type == "web_search_tool_result" and isinstance(block.content, list):
-                for result in block.content:
-                    results[result.url] = {"url": result.url, "title": result.title}
-        if message.stop_reason != "pause_turn":
-            break
-        messages.append({"role": "assistant", "content": message.content})
-    return list(results.values())
+    return current_provider().web_search(system, prompt, domains, max_uses)

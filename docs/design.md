@@ -33,6 +33,21 @@ so results can be reviewed and a step re-run without repeating the others.
 Search result URLs are read from the search tool's results, never from the model's text, so a
 link cannot be made up. Web and document text is passed to the model as data, not instructions.
 
+## Models
+
+The pipeline talks to models only through `llm.py`, which picks a provider module from the model
+name (`AIM4SCALE_MODEL` or `--model`). Each provider offers the same three functions:
+`check_credentials`, `structured` and `web_search`, and raises only `LLMError`.
+
+| | Claude (`providers/claude.py`) | Gemini (`providers/gemini.py`) |
+|---|---|---|
+| Access | Anthropic API key | Vertex AI service account |
+| Structured replies | JSON schema output | `response_schema` |
+| Web search | Server web search tool, restricted to a site, capped per pass | Google Search grounding; `site:` queries, off-site results filtered out, no cap |
+| Safety refusals | Automatic retry on a fallback model | Reported as a failure |
+
+Choosing between them is meant to be settled by `aim4scale score` on the Tajikistan answer key.
+
 ## Verification labels
 
 | Label | Meaning |
