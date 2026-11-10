@@ -162,37 +162,43 @@ def load_entries(path: Path) -> list[dict]:
     return entries
 
 
-def write_csv(organizations: list[dict], path: Path) -> None:
-    """One row per organization; lists are joined with "; " so they fit in a cell."""
-    def person(p: dict) -> str:
-        details = ", ".join(x for x in (p.get("title"), p.get("email"), p.get("phone")) if x)
-        return f"{p['name']} ({details})" if details else p["name"]
+COLUMNS = ["Type", "Organization", "Other names", "What they do (focus area)", "Activities",
+           "Contact person & details (public)", "Title", "Organization Email", "Phone Number", "Website",
+           "Sources", "Relevance", "Evidence count", "Quotes not found", "Verification"]
 
-    columns = [
-        "organization_name", "other_names", "organization_type", "relevance", "country_coverage",
-        "focus_areas", "activities", "email", "phone", "website", "contact_people",
-        "source_count", "sources", "evidence_count", "unmatched_evidence_count", "verification_status",
-    ]
+
+def table_rows(organizations: list[dict]) -> list[dict]:
+    """One row per organization in the research sheet's layout (also used by export_sheets.py).
+    Several contact people go on separate lines, with their titles on matching lines."""
+    rows = []
+    for o in organizations:
+        people = o["contact_people"]
+        rows.append({
+            "Type": o["organization_type"] or "",
+            "Organization": o["organization_name"],
+            "Other names": "; ".join(n for n in o["other_names"] if n != o["organization_name"]),
+            "What they do (focus area)": "; ".join(o["focus_areas"]),
+            "Activities": "; ".join(o["activities"]),
+            "Contact person & details (public)": "\n".join(
+                ", ".join(x for x in (p["name"], p.get("email"), p.get("phone")) if x) for p in people),
+            "Title": "\n".join(p.get("title") or "" for p in people) if any(p.get("title") for p in people) else "",
+            "Organization Email": o["contact_details"].get("email") or "",
+            "Phone Number": o["contact_details"].get("phone") or "",
+            "Website": o["contact_details"].get("website") or "",
+            "Sources": "\n".join(f"[{n}] {url}" for n, url in enumerate(o["sources"], start=1)),
+            "Relevance": o["relevance"],
+            "Evidence count": len(o["evidence"]),
+            "Quotes not found": o["unmatched_evidence_count"],
+            "Verification": o["verification_status"],
+        })
+    return rows
+
+
+def write_csv(organizations: list[dict], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig so Excel reads accents
-        writer = csv.DictWriter(file, fieldnames=columns)
+        writer = csv.DictWriter(file, fieldnames=COLUMNS)
         writer.writeheader()
-        for o in organizations:
-            writer.writerow({
-                "organization_name": o["organization_name"],
-                "other_names": "; ".join(n for n in o["other_names"] if n != o["organization_name"]),
-                "organization_type": o["organization_type"],
-                "relevance": o["relevance"],
-                "country_coverage": o["country_coverage"],
-                "focus_areas": "; ".join(o["focus_areas"]),
-                "activities": "; ".join(o["activities"]),
-                **o["contact_details"],
-                "contact_people": "; ".join(person(p) for p in o["contact_people"]),
-                "source_count": len(o["sources"]),
-                "sources": " ".join(o["sources"]),
-                "evidence_count": len(o["evidence"]),
-                "unmatched_evidence_count": o["unmatched_evidence_count"],
-                "verification_status": o["verification_status"],
-            })
+        writer.writerows(table_rows(organizations))
 
 
 def main() -> None:

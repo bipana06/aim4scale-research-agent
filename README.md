@@ -31,6 +31,7 @@ aim4scale-research-agent/
       merge_projects.py     # step 3 (projects): one row per project
       extract_digital.py    # step 2 (digital): read sources, extract digital tools
       merge_digital.py      # step 3 (digital): one row per tool
+      export_sheets.py      # step 4: one Excel workbook with all sheets
     data/                   # generated, not committed
       cache/search/         # shared by all countries
       countries/<Country>/  # everything for one country
@@ -40,6 +41,7 @@ aim4scale-research-agent/
         runs/               # step 1 run logs
         extractions/        # step 2 results
         merged/             # step 3 results
+        <Country>_research.xlsx # step 4 workbook
   frontend/                 # later
 ```
 
@@ -175,6 +177,18 @@ with the project linked (`--no-project-elements` leaves them out). Writes `merge
 and `merged/digital.csv` (Type, Name, What it does, Users, Operator, Funders / partners, Linked
 projects, Status, Launch date, Scale, Locations, Website, Origin, Conflicts, Sources).
 
+**Step 4. Export to Excel**
+
+```
+python src/export_sheets.py --country Tajikistan
+```
+
+Writes `data/countries/<Country>/<Country>_research.xlsx` from whichever `merged/*.json` files
+exist (no Gemini calls). Tabs: Organizations, Projects and Digital (same columns as the CSVs),
+Conflicts (every differing value with its source), Needs review (quotes not found, no evidence,
+conflicts, tools only seen in project documents), Evidence (every quote with its field, page and
+a clickable source link) and About. Close the file in Excel before rerunning.
+
 ## Status
 
 **Done**
@@ -187,7 +201,7 @@ projects, Status, Launch date, Scale, Locations, Website, Origin, Conflicts, Sou
 
 **Not done**
 
-- Verification and export to sheets (organizations, projects and digital tools are extracted and merged in steps 2–3).
+- Gap filling, evaluation against a finished sheet, and a one-command pipeline run.
 - Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
 
 ## Next steps (in order)
@@ -196,7 +210,7 @@ projects, Status, Launch date, Scale, Locations, Website, Origin, Conflicts, Sou
 3. **`verify_records.py`:** check that each quote exists in the source text, validate emails, phone numbers and budgets by pattern, and drop or flag anything unconfirmed.
 4. **`merge_records.py`:** merge aliases (for example LDC-CelAgrid and CelAgrid), link projects to implementers and funders, and keep conflicting values side by side with their sources.
 5. **`fill_gaps.py`:** run targeted searches for empty fields (for example "WCS Cambodia country director") with a loop limit, then re-extract.
-6. **`export_sheets.py`:** write the three sheets to Excel or Google Sheets with source columns, plus "Conflicts" and "Needs review" tabs.
+6. **`export_sheets.py`:** done (Excel). Google Sheets output could be added later.
 7. **`evaluate.py`:** score the pipeline against your finished Cambodia sheets (coverage, wrong facts, missing contacts). Use this to tune prompts.
 8. **`run_pipeline.py`:** run steps 0 to 8 for a country and sector in one command, with a human review pause before export.
 9. **`draft_report.py` (optional):** build a report from verified rows only, in the structure you used for Cambodia.

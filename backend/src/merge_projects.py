@@ -181,55 +181,73 @@ def load_entries(path: Path) -> list[dict]:
     return entries
 
 
+COLUMNS = ["Category", "Project", "Project ID", "Approval date", "Start date", "End date", "Status",
+           "Financing", "Activities", "Digital elements", "Locations", "Funders", "Implementers",
+           "Conflicts", "Sources", "Relevance", "Evidence count", "Quotes not found", "Verification"]
+
+
+def cell(values: list[dict], refs: dict[str, int]) -> str:
+    """A value given by every source shows plainly; values that differ show each with its
+    source number, e.g. "2030 [1] | 2029 [2]"."""
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0]["value"]
+    return " | ".join(f"{v['value']} " + "".join(f"[{refs[s]}]" for s in v["sources"]) for v in values)
+
+
+def dates(values: list[dict], refs: dict[str, int]) -> str:
+    if values and not _disagree("date", values):  # all compatible: show the most precise
+        return max((v["value"] for v in values), key=len)
+    return cell(values, refs)
+
+
+def status_cell(statuses: list[dict], refs: dict[str, int]) -> str:
+    return " | ".join(
+        f"{s['value']}" + (f" (as of {s['as_of']})" if s["as_of"] else "") + f" [{refs[s['source']]}]"
+        for s in statuses
+    )
+
+
+def sources_cell(sources: list[str]) -> str:
+    return "\n".join(f"[{n}] {url}" for n, url in enumerate(sources, start=1))
+
+
+def table_rows(projects: list[dict]) -> list[dict]:
+    """One row per project (also used by export_sheets.py)."""
+    rows = []
+    for p in projects:
+        refs = {url: n for n, url in enumerate(p["sources"], start=1)}
+        status = status_cell(p["status"], refs)
+        rows.append({
+            "Category": "; ".join(p["category"]),
+            "Project": p["project_name"],
+            "Project ID": "; ".join(p["project_ids"]),
+            "Approval date": dates(p["approval_date"], refs),
+            "Start date": dates(p["start_date"], refs),
+            "End date": dates(p["end_date"], refs),
+            "Status": status,
+            "Financing": cell(p["financing"], refs),
+            "Activities": "; ".join(p["components"]),
+            "Digital elements": "; ".join(p["digital_elements"]),
+            "Locations": "; ".join(p["locations"]),
+            "Funders": "; ".join(p["funders"]),
+            "Implementers": "; ".join(p["implementers"]),
+            "Conflicts": ", ".join(p["conflicts"]),
+            "Sources": sources_cell(p["sources"]),
+            "Relevance": p["relevance"],
+            "Evidence count": len(p["evidence"]),
+            "Quotes not found": p["unmatched_evidence_count"],
+            "Verification": p["verification_status"],
+        })
+    return rows
+
+
 def write_csv(projects: list[dict], path: Path) -> None:
-    """One row per project. A value given by every source shows plainly; values that
-    differ show each with its source number, e.g. "2030 [1] | 2029 [2]"."""
-
-    def cell(values: list[dict], refs: dict[str, int]) -> str:
-        if not values:
-            return ""
-        if len(values) == 1:
-            return values[0]["value"]
-        return " | ".join(f"{v['value']} " + "".join(f"[{refs[s]}]" for s in v["sources"]) for v in values)
-
-    def dates(values: list[dict], refs: dict[str, int]) -> str:
-        if values and not _disagree("date", values):  # all compatible: show the most precise
-            return max((v["value"] for v in values), key=len)
-        return cell(values, refs)
-
-    columns = ["Category", "Project", "Project ID", "Approval date", "Start date", "End date", "Status",
-               "Financing", "Activities", "Digital elements", "Locations", "Funders", "Implementers",
-               "Conflicts", "Sources", "Relevance", "Evidence count", "Quotes not found", "Verification"]
     with path.open("w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig so Excel reads accents
-        writer = csv.DictWriter(file, fieldnames=columns)
+        writer = csv.DictWriter(file, fieldnames=COLUMNS)
         writer.writeheader()
-        for p in projects:
-            refs = {url: n for n, url in enumerate(p["sources"], start=1)}
-            status = " | ".join(
-                f"{s['value']}" + (f" (as of {s['as_of']})" if s["as_of"] else "") + f" [{refs[s['source']]}]"
-                for s in p["status"]
-            )
-            writer.writerow({
-                "Category": "; ".join(p["category"]),
-                "Project": p["project_name"],
-                "Project ID": "; ".join(p["project_ids"]),
-                "Approval date": dates(p["approval_date"], refs),
-                "Start date": dates(p["start_date"], refs),
-                "End date": dates(p["end_date"], refs),
-                "Status": status,
-                "Financing": cell(p["financing"], refs),
-                "Activities": "; ".join(p["components"]),
-                "Digital elements": "; ".join(p["digital_elements"]),
-                "Locations": "; ".join(p["locations"]),
-                "Funders": "; ".join(p["funders"]),
-                "Implementers": "; ".join(p["implementers"]),
-                "Conflicts": ", ".join(p["conflicts"]),
-                "Sources": " ".join(f"[{n}] {url}" for url, n in refs.items()),
-                "Relevance": p["relevance"],
-                "Evidence count": len(p["evidence"]),
-                "Quotes not found": p["unmatched_evidence_count"],
-                "Verification": p["verification_status"],
-            })
+        writer.writerows(table_rows(projects))
 
 
 def main() -> None:

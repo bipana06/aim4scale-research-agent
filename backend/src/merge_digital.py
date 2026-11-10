@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import extractions_dir, merged_dir, show
 from merge_organizations import _best_name, _distinct, _most_common, _normalize, group_entries
-from merge_projects import _compatible, _disagree, _field_values  # shared value comparison
+from merge_projects import _disagree, _field_values, cell, dates, sources_cell, status_cell  # shared
 
 CONFLICT_FIELDS = ["launch_date", "scale"]
 LIST_FIELDS = ["users", "funders", "linked_projects", "locations"]
@@ -131,54 +131,46 @@ def merge_group(group: list[dict]) -> dict:
 # ─── Writing ─────────────────────────────────────────────────────────────────────────────
 
 
+COLUMNS = ["Type", "Name", "What it does", "Users", "Operator", "Funders / partners", "Linked projects",
+           "Status", "Launch date", "Scale", "Locations", "Website", "Origin", "Conflicts", "Sources",
+           "Relevance", "Evidence count", "Quotes not found", "Verification"]
+
+
+def table_rows(tools: list[dict]) -> list[dict]:
+    """One row per tool (also used by export_sheets.py). Values that differ show each with
+    its source number."""
+    rows = []
+    for t in tools:
+        refs = {url: n for n, url in enumerate(t["sources"], start=1)}
+        rows.append({
+            "Type": t["tool_type"] or "",
+            "Name": t["name"],
+            "What it does": t["description"] or "",
+            "Users": "; ".join(t["users"]),
+            "Operator": "; ".join(t["operator"]),
+            "Funders / partners": "; ".join(t["funders"]),
+            "Linked projects": "; ".join(t["linked_projects"]),
+            "Status": status_cell(t["status"], refs),
+            "Launch date": dates(t["launch_date"], refs),
+            "Scale": cell(t["scale"], refs),
+            "Locations": "; ".join(t["locations"]),
+            "Website": "; ".join(t["website"]),
+            "Origin": t["origin"],
+            "Conflicts": ", ".join(t["conflicts"]),
+            "Sources": sources_cell(t["sources"]),
+            "Relevance": t["relevance"],
+            "Evidence count": len(t["evidence"]),
+            "Quotes not found": t["unmatched_evidence_count"],
+            "Verification": t["verification_status"],
+        })
+    return rows
+
+
 def write_csv(tools: list[dict], path: Path) -> None:
-    """One row per tool. Values that differ show each with its source number."""
-
-    def cell(values: list[dict], refs: dict[str, int]) -> str:
-        if not values:
-            return ""
-        if len(values) == 1:
-            return values[0]["value"]
-        return " | ".join(f"{v['value']} " + "".join(f"[{refs[s]}]" for s in v["sources"]) for v in values)
-
-    def date(values: list[dict], refs: dict[str, int]) -> str:
-        if values and all(_compatible(a["value"], b["value"]) for a in values for b in values):
-            return max((v["value"] for v in values), key=len)  # all agree: show the most precise
-        return cell(values, refs)
-
-    columns = ["Type", "Name", "What it does", "Users", "Operator", "Funders / partners", "Linked projects",
-               "Status", "Launch date", "Scale", "Locations", "Website", "Origin", "Conflicts", "Sources",
-               "Relevance", "Evidence count", "Quotes not found", "Verification"]
     with path.open("w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig so Excel reads accents
-        writer = csv.DictWriter(file, fieldnames=columns)
+        writer = csv.DictWriter(file, fieldnames=COLUMNS)
         writer.writeheader()
-        for t in tools:
-            refs = {url: n for n, url in enumerate(t["sources"], start=1)}
-            status = " | ".join(
-                f"{s['value']}" + (f" (as of {s['as_of']})" if s["as_of"] else "") + f" [{refs[s['source']]}]"
-                for s in t["status"]
-            )
-            writer.writerow({
-                "Type": t["tool_type"] or "",
-                "Name": t["name"],
-                "What it does": t["description"] or "",
-                "Users": "; ".join(t["users"]),
-                "Operator": "; ".join(t["operator"]),
-                "Funders / partners": "; ".join(t["funders"]),
-                "Linked projects": "; ".join(t["linked_projects"]),
-                "Status": status,
-                "Launch date": date(t["launch_date"], refs),
-                "Scale": cell(t["scale"], refs),
-                "Locations": "; ".join(t["locations"]),
-                "Website": "; ".join(t["website"]),
-                "Origin": t["origin"],
-                "Conflicts": ", ".join(t["conflicts"]),
-                "Sources": " ".join(f"[{n}] {url}" for url, n in refs.items()),
-                "Relevance": t["relevance"],
-                "Evidence count": len(t["evidence"]),
-                "Quotes not found": t["unmatched_evidence_count"],
-                "Verification": t["verification_status"],
-            })
+        writer.writerows(table_rows(tools))
 
 
 def main() -> None:

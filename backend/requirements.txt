@@ -5,3 +5,4 @@ beautifulsoup4>=4.12 # pull readable text out of webpages
 google-genai>=3.0    # Gemini through Vertex AI
 pydantic>=2.0        # validated structured extraction schema
 python-dotenv>=1.0   # load settings from backend/.env
+openpyxl>=3.1         # write the Excel workbook (step 4)
