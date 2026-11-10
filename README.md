@@ -29,6 +29,8 @@ aim4scale-research-agent/
       merge_organizations.py # step 3: one row per organization
       extract_projects.py   # step 2 (projects): read sources, extract projects
       merge_projects.py     # step 3 (projects): one row per project
+      extract_digital.py    # step 2 (digital): read sources, extract digital tools
+      merge_digital.py      # step 3 (digital): one row per tool
     data/                   # generated, not committed
       cache/search/         # shared by all countries
       countries/<Country>/  # everything for one country
@@ -152,6 +154,27 @@ field in the Conflicts column. Status is listed with its date, latest first. Wri
 Start date, End date, Status, Financing, Activities, Digital elements, Locations, Funders,
 Implementers, Conflicts, Sources).
 
+**Digital: steps 2 and 3**
+
+```
+python src/source_triage.py --country Tajikistan --category Digital
+python src/extract_digital.py --country Tajikistan --limit 5
+python src/merge_digital.py --country Tajikistan
+```
+
+`extract_digital.py` reads `sources/digital_triaged.csv` (or `digital_sources.csv`) and writes
+`extractions/digital.json`: one record per digital tool (app, SMS or hotline service, government
+information system, platform, payments, sensors) with type, what it does, users, operator,
+funders, linked projects, status (with the date it refers to), launch date, scale as stated,
+locations and website; every quote names the field it supports.
+
+`merge_digital.py` matches tools by name and acronym, keeps differing launch dates or scale
+figures side by side with their source numbers, and also adds the digital systems found inside
+project documents (`digital_elements` in `extractions/projects.json`), marked `from project`
+with the project linked (`--no-project-elements` leaves them out). Writes `merged/digital.json`
+and `merged/digital.csv` (Type, Name, What it does, Users, Operator, Funders / partners, Linked
+projects, Status, Launch date, Scale, Locations, Website, Origin, Conflicts, Sources).
+
 ## Status
 
 **Done**
@@ -164,7 +187,7 @@ Implementers, Conflicts, Sources).
 
 **Not done**
 
-- Extraction for Digital records, verification, export to sheets (organizations and projects are extracted and merged in steps 2–3).
+- Verification and export to sheets (organizations, projects and digital tools are extracted and merged in steps 2–3).
 - Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
 
 ## Next steps (in order)
