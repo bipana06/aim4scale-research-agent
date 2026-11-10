@@ -1,0 +1,238 @@
+"""Merge organizations found across many documents into one row per organization.
+
+Reads the per-document output of read_document.py and combines entries for the same
+organization ("World Bank", "The World Bank", "MAFF" and "Ministry of Agriculture, Forestry
+and Fisheries (MAFF)" become one row each), keeping every activity, contact and quote.
+
+Reads and writes a country's folder:
+    in:  data/countries/<Country>/extractions/organizations_extractions.json
+    out: data/countries/<Country>/merged/organizations.json  (full detail)
+         data/countries/<Country>/merged/organizations.csv   (one row per organization, for Excel)
+
+Usage (from backend/, or anywhere):
+    python src/merge_organizations.py --country Cambodia
+    python src/merge_organizations.py --country Cambodia --include-indirect
+    python src/merge_organizations.py --country Cambodia --input path/to/other_extractions.json
+
+Indirectly related organizations are left out unless --include-indirect is given; their names are printed so nothing disappears silently.
+"""
+
+import argparse
+import csv
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
+from common.paths import extractions_dir, merged_dir
+
+
+# ─── Recognizing the same organization under different names ─────────────────────────────
+
+
+def _normalize(text: str) -> str:
+    """Lowercase letters and digits only: "The World Bank" -> "theworldbank"."""
+    return re.sub(r"[^\w]", "", text.lower())
+
+
+def _is_acronym(text: str) -> bool:
+    """True for short all-caps names like MAFF, GDAHP, DH-TMH or IFAD."""
+    letters = re.sub(r"[^A-Za-z]", "", text)
+    return 2 <= len(letters) <= 10 and letters.isupper()
+
+
+def name_keys(name: str) -> set[str]:
+    """Every key an organization can be recognized by.
+
+    "Ministry of Agriculture, Forestry and Fisheries (MAFF)" gives the full name and "maff";
+    "The World Bank" gives "worldbank"; "MAFF" on its own gives "maff". Two entries that
+    share any key are treated as the same organization.
+    """
+    keys = set()
+    full = re.sub(r"\s*\(([^)]*)\)", "", name).strip()      # name without "(...)"
+    full = re.sub(r"^the\s+", "", full, flags=re.I)          # drop a leading "The"
+    if full:
+        keys.add(_normalize(full))
+    for inside in re.findall(r"\(([^)]*)\)", name):          # "(MAFF)"
+        if _is_acronym(inside):
+            keys.add(_normalize(inside))
+    return {k for k in keys if k}
+
+
+def group_entries(entries: list[dict]) -> list[list[dict]]:
+    """Group entries that share a name key (directly or through a chain of entries)."""
+    parent = list(range(len(entries)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[str, int] = {}  # key -> first entry seen with it
+    for i, entry in enumerate(entries):
+        for key in name_keys(entry["organization_name"]):
+            if key in owner:
+                parent[root(i)] = root(owner[key])
+            else:
+                owner[key] = i
+
+    groups: dict[int, list[dict]] = {}
+    for i, entry in enumerate(entries):
+        groups.setdefault(root(i), []).append(entry)
+    return list(groups.values())
+
+
+# ─── Combining a group into one organization ─────────────────────────────────────────────
+
+
+def _most_common(values: list) -> str | None:
+    """The most frequent non-empty value; ties go to the one seen first."""
+    values = [v for v in values if v]
+    return Counter(values).most_common(1)[0][0] if values else None
+
+
+def _distinct(values: list[str]) -> list[str]:
+    """Non-empty values in first-seen order, ignoring case and punctuation differences."""
+    seen, result = set(), []
+    for value in values:
+        key = _normalize(value or "")
+        if key and key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
+
+
+def _best_name(names: list[str]) -> str:
+    """Prefer a full name with its acronym, e.g. "Ministry of ... (MAFF)", else the longest."""
+    with_acronym = [n for n in names if re.search(r"\(([^)]*)\)", n)]
+    return max(with_acronym or names, key=len)
+
+
+def merge_group(group: list[dict]) -> dict:
+    """Combine every entry for one organization into a single record."""
+    relevances = {e.get("relevance") for e in group}
+    people: dict[str, dict] = {}
+    for entry in group:
+        for person in entry.get("contact_people", []):
+            people.setdefault(_normalize(person["name"]), person)
+
+    evidence = []
+    for entry in group:
+        for item in entry["evidence"]:
+            if item not in evidence:
+                evidence.append(item)
+
+    return {
+        "organization_name": _best_name([e["organization_name"] for e in group]),
+        "other_names": _distinct([e["organization_name"] for e in group]),
+        "organization_type": _most_common([e.get("organization_type") for e in group]),
+        "country_coverage": _most_common([e.get("country_coverage") for e in group]),
+        # Different documents describe different parts of an organization's work, so all
+        # focus areas are kept rather than picking one.
+        "focus_areas": _distinct([e.get("focus_area") for e in group]),
+        "relevance": "direct" if "direct" in relevances else ("indirect" if "indirect" in relevances else None),
+        "activities": _distinct([a for e in group for a in e.get("activities", [])]),
+        "contact_details": {
+            field: _most_common([e.get("contact_details", {}).get(field) for e in group])
+            for field in ("email", "phone", "website")
+        },
+        "contact_people": list(people.values()),
+        "sources": _distinct([e["source_url"] for e in group]),
+        "evidence": evidence,
+        "unmatched_evidence_count": sum(e.get("unmatched_evidence_count", 0) for e in group),
+        "verification_status": "needs_review",
+    }
+
+
+# ─── Reading and writing ─────────────────────────────────────────────────────────────────
+
+
+def load_entries(path: Path) -> list[dict]:
+    """Flatten read_document.py output into one entry per organization per document."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    documents = data if isinstance(data, list) else [data]
+    entries = []
+    for document in documents:
+        for organization in document.get("organizations", []):
+            if organization.get("organization_name"):
+                entries.append({**organization, "source_url": document["source_url"]})
+    return entries
+
+
+def write_csv(organizations: list[dict], path: Path) -> None:
+    """One row per organization; lists are joined with "; " so they fit in a cell."""
+    def person(p: dict) -> str:
+        details = ", ".join(x for x in (p.get("title"), p.get("email"), p.get("phone")) if x)
+        return f"{p['name']} ({details})" if details else p["name"]
+
+    columns = [
+        "organization_name", "other_names", "organization_type", "relevance", "country_coverage",
+        "focus_areas", "activities", "email", "phone", "website", "contact_people",
+        "source_count", "sources", "evidence_count", "unmatched_evidence_count", "verification_status",
+    ]
+    with path.open("w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig so Excel reads accents
+        writer = csv.DictWriter(file, fieldnames=columns)
+        writer.writeheader()
+        for o in organizations:
+            writer.writerow({
+                "organization_name": o["organization_name"],
+                "other_names": "; ".join(n for n in o["other_names"] if n != o["organization_name"]),
+                "organization_type": o["organization_type"],
+                "relevance": o["relevance"],
+                "country_coverage": o["country_coverage"],
+                "focus_areas": "; ".join(o["focus_areas"]),
+                "activities": "; ".join(o["activities"]),
+                **o["contact_details"],
+                "contact_people": "; ".join(person(p) for p in o["contact_people"]),
+                "source_count": len(o["sources"]),
+                "sources": " ".join(o["sources"]),
+                "evidence_count": len(o["evidence"]),
+                "unmatched_evidence_count": o["unmatched_evidence_count"],
+                "verification_status": o["verification_status"],
+            })
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Merge organizations found across documents.")
+    parser.add_argument("--country", default="Cambodia", help="country folder to read and write (default: Cambodia)")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help="extraction JSON (default: data/countries/<Country>/extractions/organizations_extractions.json)",
+    )
+    parser.add_argument("--include-indirect", action="store_true", help="keep indirectly related organizations")
+    parser.add_argument("--out", type=Path, help="JSON output (default: data/countries/<Country>/merged/organizations.json)")
+    parser.add_argument("--csv", type=Path, help="CSV output (default: data/countries/<Country>/merged/organizations.csv)")
+    args = parser.parse_args()
+    args.input = args.input or extractions_dir(args.country) / "organizations_extractions.json"
+    args.out = args.out or merged_dir(args.country) / "organizations.json"
+    args.csv = args.csv or merged_dir(args.country) / "organizations.csv"
+
+    try:
+        entries = load_entries(args.input)
+    except (OSError, json.JSONDecodeError, KeyError) as error:
+        sys.exit(f"Couldn't read {args.input}: {error}")
+
+    organizations = [merge_group(g) for g in group_entries(entries)]
+    organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
+
+    if not args.include_indirect:
+        indirect = [o for o in organizations if o["relevance"] == "indirect"]
+        organizations = [o for o in organizations if o["relevance"] != "indirect"]
+        if indirect:
+            names = ", ".join(o["organization_name"] for o in indirect)
+            print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): {names}")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.csv.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(organizations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_csv(organizations, args.csv)
+    print(f"{len(entries)} entries from documents -> {len(organizations)} organizations")
+    print(f"Saved {args.out} and {args.csv}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,147 @@
+# Livestock Sector Research Agent (backend)
+
+Goal: given a country and a sector, research and produce three sheets, each cell traceable to a source:
+
+1. **Organizations**
+2. **Projects**
+3. **Digital** (infrastructure, services, advisories)
+
+This is a fixed pipeline with LLM steps (Gemini on Vertex AI), not a free-roaming agent. Each step reads the previous step's output, so every stage can be checked.
+
+## Folder structure
+
+```
+aim4scale-research-agent/
+  credentials/              # service-account key (git-ignored)
+  backend/
+    .env                    # settings and keys (never commit; copy .env.example)
+    requirements.txt
+    common/
+      paths.py              # every folder location
+      env.py                # loads backend/.env
+      llm.py                # Gemini via Vertex AI
+      search.py             # cached search (SerpAPI)
+    src/
+      country_profile.py    # step 0
+      source_discovery.py   # step 1
+      read_document.py      # step 2: read sources, extract organizations
+      merge_organizations.py # step 3: one row per organization
+    data/                   # generated, not committed
+      cache/search/         # shared by all countries
+      countries/<Country>/  # everything for one country
+        profile_<sector>.json
+        sources/            # step 1 source lists
+        downloads/          # step 1 PDFs
+        runs/               # step 1 run logs
+        extractions/        # step 2 results
+        merged/             # step 3 results
+  frontend/                 # later
+```
+
+## One-time setup
+
+From the project folder:
+
+```
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r backend/requirements.txt
+cp backend/.env.example backend/.env    # then fill it in
+```
+
+Put the service-account key in `credentials/` and point `GOOGLE_APPLICATION_CREDENTIALS` at it
+(`credentials/<file>.json`; relative paths are read from the project folder). Set `GEMINI_MODEL`
+to a model your Vertex project can use.
+
+## Run steps
+
+Run from `backend/`. Paths don't depend on the current folder, so other folders work too.
+
+**Step 0. Build the country profile (once per country and sector)**
+
+```
+python src/country_profile.py --country Tajikistan --sector Livestock
+```
+
+Output: `data/countries/Tajikistan/profile_livestock.json` with government agencies and acronyms, government domains, languages, local-language sector terms, the frontline animal health worker term, key donors and known organizations. It also lists `needs_review` fields.
+
+Open the file and correct anything wrong before step 1. Use `--refresh` to rebuild it.
+
+**Step 1. Discover sources (once per category)**
+
+```
+python src/source_discovery.py --country Tajikistan --category Organizations --download-pdfs
+python src/source_discovery.py --country Tajikistan --category Projects --download-pdfs
+python src/source_discovery.py --country Tajikistan --category Digital --download-pdfs
+```
+
+Categories: `Organizations`, `Projects`, `Digital`, `Policy` (optional). Modes: `--mode quick | standard | comprehensive`.
+
+Optional flags:
+
+- `--seed-orgs "AVSF,CelAgrid"` looks up named organizations directly (Organizations only).
+- `--download-pdfs` downloads discovered PDFs to `data/countries/<Country>/downloads/`; step 2 then reads them from disk.
+- `--no-cache` ignores cached searches.
+- `--profile path.json` uses a specific profile file.
+- `--output path.csv` overrides the output location.
+
+Output:
+
+- `data/countries/<Country>/sources/<category>_sources.csv` and `.json`: one row per unique URL, with title, snippet, domain, provisional domain type, `source_tier` (primary or secondary), whether it is a PDF, search position, matched queries, date clues and `local_path` (relative to the country folder).
+- `data/countries/<Country>/runs/<timestamp>_<category>.json`: the queries used and run parameters.
+- `data/cache/search/`: cached search results, so reruns do not spend search credits.
+
+Notes: domain types and search position are clues, not verified classifications or relevance scores. Dates inferred from snippets must be checked at the source.
+
+**Step 2. Read sources and extract organizations**
+
+```
+python src/read_document.py --country Tajikistan --limit 10            # first 10 Organizations sources
+python src/read_document.py --country Tajikistan --category Projects   # read another source list
+```
+
+Reads `sources/<category>_sources.csv`, uses downloaded PDFs when `local_path` points to one, and
+writes `extractions/<category>_extractions.json`, saving after every source. One Gemini call per
+source for most documents.
+
+**Step 3. Merge organizations across documents**
+
+```
+python src/merge_organizations.py --country Tajikistan
+```
+
+Writes `merged/organizations.json` and `merged/organizations.csv`.
+
+## Status
+
+**Done**
+
+- Shared helpers: paths, Gemini via Vertex AI, cached paginated search.
+- Step 0: auto-generated, editable country profile (no manual config needed for a new country).
+- Step 1: source discovery with a profile-driven query plan, round-robin themes, category-specific ranking, donor-database queries for Projects, local-language queries, seed organizations, de-duplication, optional PDF download and run logs.
+- Output sheet schemas defined (Organizations, Projects, Digital).
+
+**Not done**
+
+- Extraction for Projects and Digital records, verification, export to sheets (organizations are read and merged in steps 2–3).
+- Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
+
+## Next steps (in order)
+>>>>>> . **`source_triage.py`:** score each discovered source's relevance to the category with Gemini (title and snippet), drop noise, and pick the top N to read. Output a ranked shortlist.
+1. **`fetch_content.py`:** download pages and PDFs, extract text (OCR fallback for scans), detect language, translate if needed and flag machine translation. Cache by URL hash. Output `data/downloads` and a text store.
+2. **`extract_records.py`:** the core step. Gemini extracts records into the three sheet schemas as strict JSON, with an exact supporting quote per field and "Not stated" when absent. Add the extra fields found useful: locations, funder, size, GDAHP-type government collaboration, source date, evidence quote, confidence.
+3. **`verify_records.py`:** check that each quote exists in the source text, validate emails, phone numbers and budgets by pattern, and drop or flag anything unconfirmed.
+4. **`merge_records.py`:** merge aliases (for example LDC-CelAgrid and CelAgrid), link projects to implementers and funders, and keep conflicting values side by side with their sources.
+5. **`fill_gaps.py`:** run targeted searches for empty fields (for example "WCS Cambodia country director") with a loop limit, then re-extract.
+6. **`export_sheets.py`:** write the three sheets to Excel or Google Sheets with source columns, plus "Conflicts" and "Needs review" tabs.
+7. **`evaluate.py`:** score the pipeline against your finished Cambodia sheets (coverage, wrong facts, missing contacts). Use this to tune prompts.
+8. **`run_pipeline.py`:** run steps 0 to 8 for a country and sector in one command, with a human review pause before export.
+9. **`draft_report.py` (optional):** build a report from verified rows only, in the structure you used for Cambodia.
+10. **API and frontend:** add `backend/api/` (FastAPI) to start runs and read results, then a frontend (Streamlit first, a web app if colleagues need it).
+
+## Principles
+
+- Every fact carries a source URL, retrieval date and an exact quote.
+- Missing information stays "Not recorded"; the pipeline never guesses.
+- Conflicting figures are kept and flagged, not silently resolved.
+- Machine-translated sources are labeled.
+- A human reviews flagged rows before anything is shared.
