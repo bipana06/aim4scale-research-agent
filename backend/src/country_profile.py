@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.llm import generate_json
 from common.search import serpapi_search
 from common.env import load_env
-from common.paths import profile_path
+from common.paths import profile_path, show
 
 PROFILE_QUERIES = [
     "{country} ministry government agency responsible for {sector}",
@@ -117,7 +117,7 @@ def main():
 
     path = Path(args.output) if args.output else profile_path(args.country, args.sector)
     if os.path.exists(path) and not args.refresh:
-        print(f"Profile already exists: {path} (use --refresh to rebuild)")
+        print(f"Profile already exists: {show(path)} (use --refresh to rebuild)")
         return
 
     print(f"Building profile for {args.country} / {args.sector}")
@@ -127,7 +127,7 @@ def main():
     with open(path, "w", encoding="utf-8") as f:
         json.dump(profile, f, indent=2, ensure_ascii=False)
 
-    print(f"\nSaved: {path}")
+    print(f"\nSaved: {show(path)}")
     print("Agencies:", [a.get("acronym") or a.get("name") for a in profile.get("government_agencies", [])])
     print("Languages:", [l.get("code") for l in profile.get("languages", [])])
     print("Frontline worker term:", (profile.get("frontline_worker_term") or {}).get("term"))

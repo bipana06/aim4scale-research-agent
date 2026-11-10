@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.paths import extractions_dir, merged_dir
+from common.paths import extractions_dir, merged_dir, show
 
 
 # ─── Recognizing the same organization under different names ─────────────────────────────
@@ -214,7 +214,7 @@ def main() -> None:
     try:
         entries = load_entries(args.input)
     except (OSError, json.JSONDecodeError, KeyError) as error:
-        sys.exit(f"Couldn't read {args.input}: {error}")
+        sys.exit(f"Couldn't read {show(args.input)}: {getattr(error, 'strerror', None) or error}")
 
     organizations = [merge_group(g) for g in group_entries(entries)]
     organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
@@ -231,7 +231,7 @@ def main() -> None:
     args.out.write_text(json.dumps(organizations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     write_csv(organizations, args.csv)
     print(f"{len(entries)} entries from documents -> {len(organizations)} organizations")
-    print(f"Saved {args.out} and {args.csv}")
+    print(f"Saved {show(args.out)} and {show(args.csv)}")
 
 
 if __name__ == "__main__":

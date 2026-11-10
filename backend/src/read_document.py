@@ -1,7 +1,8 @@
 """Read source documents and extract organization profiles with Gemini.
 
 Reads step 1's source list for a country and writes what it finds to that country's folder:
-    in:  data/countries/<Country>/sources/<category>_sources.csv
+    in:  data/countries/<Country>/sources/<category>_triaged.csv if triage ran (rows marked
+         read = no are skipped), else <category>_sources.csv
     out: data/countries/<Country>/extractions/<category>_extractions.json
 PDFs that step 1 already downloaded (local_path) are read from disk instead of fetched again.
 
@@ -31,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.env import gemini_location, gemini_model, load_env
-from common.paths import extractions_dir, resolve_local_path, sources_csv
+from common.paths import extractions_dir, resolve_local_path, show, sources_csv, triaged_csv
 
 USER_AGENT = "aim4scale-research-agent/0.1"
 TIMEOUT_SECONDS = 60
@@ -438,12 +439,19 @@ def extract_document(
 
 
 def read_csv_sources(path: Path, limit: int | None) -> list[dict[str, str]]:
-    """Load source URLs and their context from a web-results CSV."""
+    """Load source URLs and their context from a source list.
+
+    A triaged list (with a "read" column) is already sorted best first; rows marked
+    read = no are skipped before --limit is applied.
+    """
     with path.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
         if not reader.fieldnames or "url" not in reader.fieldnames:
             raise ValueError(f"{path} must have a 'url' column.")
-        rows = [row for row in reader if row.get("url", "").strip()]
+        rows = [
+            row for row in reader
+            if row.get("url", "").strip() and (row.get("read") or "yes").strip().lower() != "no"
+        ]
 
     unique_rows: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -494,7 +502,7 @@ def main() -> None:
     parser.add_argument(
         "--input-csv",
         type=Path,
-        help="source list to read instead (default: data/countries/<Country>/sources/<category>_sources.csv)",
+        help="source list to read instead (default: sources/<category>_triaged.csv if it exists, else <category>_sources.csv)",
     )
     parser.add_argument(
         "--out",
@@ -524,7 +532,8 @@ def main() -> None:
         ]
         default_output = extractions_dir(country) / "single_source_extraction.json"
     else:
-        input_csv = args.input_csv or sources_csv(country, args.category)
+        triaged = triaged_csv(country, args.category)
+        input_csv = args.input_csv or (triaged if triaged.exists() else sources_csv(country, args.category))
         try:
             rows = read_csv_sources(input_csv, args.limit)
         except (OSError, csv.Error, ValueError) as error:
@@ -541,8 +550,8 @@ def main() -> None:
             for row in rows
         ]
         if not sources:
-            parser.error(f"No source URLs found in {input_csv}.")
-        print(f"Reading {len(sources)} source(s) from {input_csv}", file=sys.stderr)
+            parser.error(f"No source URLs found in {show(input_csv)}.")
+        print(f"Reading {len(sources)} source(s) from {show(input_csv)}", file=sys.stderr)
         default_output = extractions_dir(country) / f"{args.category.lower()}_extractions.json"
 
     try:
@@ -587,7 +596,7 @@ def main() -> None:
         results.append(result)
         _save(results, output, single=bool(args.source))
 
-    print(f"Saved {len(results)} result(s) to {output}")
+    print(f"Saved {len(results)} result(s) to {show(output)}")
 
 
 if __name__ == "__main__":

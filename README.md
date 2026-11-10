@@ -24,13 +24,14 @@ aim4scale-research-agent/
     src/
       country_profile.py    # step 0
       source_discovery.py   # step 1
+      source_triage.py      # step 1.5: score sources, pick which to read
       read_document.py      # step 2: read sources, extract organizations
       merge_organizations.py # step 3: one row per organization
     data/                   # generated, not committed
       cache/search/         # shared by all countries
       countries/<Country>/  # everything for one country
         profile_<sector>.json
-        sources/            # step 1 source lists
+        sources/            # step 1 source lists, step 1.5 triaged lists
         downloads/          # step 1 PDFs
         runs/               # step 1 run logs
         extractions/        # step 2 results
@@ -92,14 +93,30 @@ Output:
 
 Notes: domain types and search position are clues, not verified classifications or relevance scores. Dates inferred from snippets must be checked at the source.
 
+**Step 1.5. Triage: pick which sources to read**
+
+```
+python src/source_triage.py --country Tajikistan --category Organizations
+python src/source_triage.py --country Tajikistan --category Projects --top 30
+```
+
+Scores every source 0-3 from its title, snippet and domain only (no document is opened), about
+40 sources per Gemini call, with a one-line reason. Writes `sources/<category>_triaged.csv`
+(+ `.json`): the same rows, best first, plus `triage_rank`, `triage_score`, `triage_label`,
+`triage_reason` and `read` (yes/no). By default score 2 or 3 is marked to read (`--min-score`);
+`--top N` marks the best N instead. Rows triage couldn't score are kept and marked to read.
+Rerunning only scores new rows (`--rescore` scores all again). The cheaper model is usually
+enough: `--model gemini-3.1-flash-lite`. You can edit the `read` column by hand.
+
 **Step 2. Read sources and extract organizations**
 
 ```
-python src/read_document.py --country Tajikistan --limit 10            # first 10 Organizations sources
+python src/read_document.py --country Tajikistan --limit 10            # best 10 Organizations sources
 python src/read_document.py --country Tajikistan --category Projects   # read another source list
 ```
 
-Reads `sources/<category>_sources.csv`, uses downloaded PDFs when `local_path` points to one, and
+Reads `sources/<category>_triaged.csv` when triage has run (skipping rows marked `read = no`,
+best first), otherwise `sources/<category>_sources.csv`. Uses downloaded PDFs when `local_path` points to one, and
 writes `extractions/<category>_extractions.json`, saving after every source. One Gemini call per
 source for most documents.
 
@@ -118,6 +135,7 @@ Writes `merged/organizations.json` and `merged/organizations.csv`.
 - Shared helpers: paths, Gemini via Vertex AI, cached paginated search.
 - Step 0: auto-generated, editable country profile (no manual config needed for a new country).
 - Step 1: source discovery with a profile-driven query plan, round-robin themes, category-specific ranking, donor-database queries for Projects, local-language queries, seed organizations, de-duplication, optional PDF download and run logs.
+- Step 1.5: triage that scores sources from title and snippet and marks which to read.
 - Output sheet schemas defined (Organizations, Projects, Digital).
 
 **Not done**
@@ -126,7 +144,6 @@ Writes `merged/organizations.json` and `merged/organizations.csv`.
 - Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
 
 ## Next steps (in order)
->>>>>> . **`source_triage.py`:** score each discovered source's relevance to the category with Gemini (title and snippet), drop noise, and pick the top N to read. Output a ranked shortlist.
 1. **`fetch_content.py`:** download pages and PDFs, extract text (OCR fallback for scans), detect language, translate if needed and flag machine translation. Cache by URL hash. Output `data/downloads` and a text store.
 2. **`extract_records.py`:** the core step. Gemini extracts records into the three sheet schemas as strict JSON, with an exact supporting quote per field and "Not stated" when absent. Add the extra fields found useful: locations, funder, size, GDAHP-type government collaboration, source date, evidence quote, confidence.
 3. **`verify_records.py`:** check that each quote exists in the source text, validate emails, phone numbers and budgets by pattern, and drop or flag anything unconfirmed.

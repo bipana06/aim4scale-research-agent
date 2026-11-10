@@ -5,6 +5,7 @@
       countries/<Country>/
         profile_<sector>.json        step 0  country_profile.py
         sources/<category>_sources.csv/.json   step 1  source_discovery.py
+        sources/<category>_triaged.csv/.json   step 1.5 source_triage.py
         downloads/                   step 1  PDFs (--download-pdfs)
         runs/                        step 1  run logs
         extractions/                 step 2  read_document.py
@@ -40,6 +41,10 @@ def sources_csv(country: str, category: str) -> Path:
     return country_dir(country) / "sources" / f"{category.lower()}_sources.csv"
 
 
+def triaged_csv(country: str, category: str) -> Path:
+    return country_dir(country) / "sources" / f"{category.lower()}_triaged.csv"
+
+
 def downloads_dir(country: str) -> Path:
     return country_dir(country) / "downloads"
 
@@ -54,6 +59,16 @@ def extractions_dir(country: str) -> Path:
 
 def merged_dir(country: str) -> Path:
     return country_dir(country) / "merged"
+
+
+def show(path: str | Path) -> str:
+    """Path for messages: relative to the project folder when inside it, e.g.
+    "backend/data/countries/Cambodia/extractions/organizations_extractions.json"."""
+    path = Path(path).resolve()
+    try:
+        return path.relative_to(PROJECT_DIR.resolve()).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def relative_to_country(country: str, path: str | Path) -> str:

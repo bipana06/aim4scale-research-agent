@@ -44,7 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.env import load_env
-from common.paths import (downloads_dir, profile_path, relative_to_country, runs_dir,
+from common.paths import (downloads_dir, profile_path, relative_to_country, runs_dir, show,
                           sources_csv)
 
 from common.search import serpapi_search, STATS
@@ -264,7 +264,7 @@ def load_profile(req: dict, path: Optional[str]) -> dict:
     path = path or str(profile_path(req["country"], req["sector"]))
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            print(f"Using country profile: {path}")
+            print(f"Using country profile: {show(path)}")
             return json.load(f)
     print("No country profile found. Run country_profile.py for better queries "
           "(continuing with generic queries).")
@@ -463,7 +463,7 @@ def download_pdfs(rows: list[dict], folder: str, country: str, max_mb: int = 50,
     os.makedirs(folder, exist_ok=True)
     pdfs = [r for r in rows if r["is_pdf"]][:max_downloads]
     max_bytes = max_mb * 1024 * 1024
-    print(f"\nDownloading up to {len(pdfs)} PDFs into '{folder}/' ...")
+    print(f"\nDownloading up to {len(pdfs)} PDFs into '{show(folder)}/' ...")
 
     with requests.Session() as session:
         for number, row in enumerate(pdfs, 1):
@@ -548,7 +548,7 @@ def save_results(rows: list[dict], csv_path: str, json_path: str) -> None:
             writer.writerow(out)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(rows, f, indent=2, ensure_ascii=False)
-    print(f"\nSaved {len(rows)} sources:\n  CSV:  {csv_path}\n  JSON: {json_path}")
+    print(f"\nSaved {len(rows)} sources:\n  CSV:  {show(csv_path)}\n  JSON: {show(json_path)}")
 
 
 def save_run_log(req: dict, plan: list[dict], rows: list[dict], args) -> None:
@@ -559,7 +559,7 @@ def save_run_log(req: dict, plan: list[dict], rows: list[dict], args) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"request": req, "plan": plan, "unique_sources": len(rows),
                    "args": vars(args)}, f, indent=2, ensure_ascii=False)
-    print(f"  Run log: {path}")
+    print(f"  Run log: {show(path)}")
 
 
 # --------------------------------------------------------------------------- #
