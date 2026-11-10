@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Step 3 (projects): merge projects found across documents into one row per project.
+
+Projects are matched by donor ID first ("P180535", "WB P180535" and "P180535-xxx" are the
+same), then by name, including acronyms ("CILVCP" and "Cambodia Inclusive Livestock Value
+Chains Project (CILVCP)"). Two projects with different IDs are never merged.
+
+When documents disagree on dates or financing, every value is kept with its source and the
+project is flagged in the Conflicts column; nothing is silently picked. Status is shown with
+the date it refers to, latest first, since status changes over time.
+
+    in:  data/countries/<Country>/extractions/projects.json
+    out: data/countries/<Country>/merged/projects.json (full detail, every quote)
+         data/countries/<Country>/merged/projects.csv  (one row per project, for Excel)
+
+Run from backend/ (or anywhere):
+    python src/merge_projects.py --country Cambodia
+    python src/merge_projects.py --country Cambodia --include-indirect
+"""
+
+import argparse
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
+from common.paths import extractions_dir, merged_dir, show
+from merge_organizations import _best_name, _distinct, _normalize, name_keys  # shared name matching
+
+# Fields where documents can disagree; status is handled separately (it changes over time).
+CONFLICT_FIELDS = ["approval_date", "start_date", "end_date", "financing"]
+LIST_FIELDS = ["funders", "implementers", "locations", "components", "digital_elements"]
+
+
+# ─── Recognizing the same project ────────────────────────────────────────────────────────
+
+ID_PATTERNS = [
+    (re.compile(r"\bP\d{6}\b", re.I), "WB"),         # World Bank: P180535
+    (re.compile(r"\b\d{5}-\d{3}\b"), "ADB"),         # ADB: 57307-001
+    (re.compile(r"\b\d{10}\b"), "IFAD"),             # IFAD: 2000005039
+]
+
+
+def id_keys(project_id: str | None) -> set[str]:
+    """Matching keys for a donor ID, ignoring how it's written around the number."""
+    if not project_id:
+        return set()
+    keys = {f"{donor}:{m.group(0).upper()}" for pattern, donor in ID_PATTERNS for m in pattern.finditer(project_id)}
+    return keys or {"ID:" + _normalize(project_id)}
+
+
+def group_projects(entries: list[dict]) -> list[list[dict]]:
+    """Group entries that share an ID or a name key, never joining two different IDs."""
+    parent = list(range(len(entries)))
+    ids = [id_keys(e.get("project_id")) for e in entries]  # IDs held by each group's root
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def join(a: int, b: int) -> None:
+        ra, rb = root(a), root(b)
+        if ra == rb:
+            return
+        if ids[ra] and ids[rb] and not ids[ra] & ids[rb]:
+            return  # different donor IDs: different projects even if the names match
+        parent[rb] = ra
+        ids[ra] |= ids[rb]
+
+    owner: dict[str, int] = {}
+    for i, entry in enumerate(entries):  # IDs first, so ID matches win over name matches
+        for key in id_keys(entry.get("project_id")):
+            owner.setdefault(key, i)
+            join(owner[key], i)
+    for i, entry in enumerate(entries):
+        for key in name_keys(entry.get("project_name") or ""):
+            owner.setdefault("NAME:" + key, i)
+            join(owner["NAME:" + key], i)
+
+    groups: dict[int, list[dict]] = {}
+    for i, entry in enumerate(entries):
+        groups.setdefault(root(i), []).append(entry)
+    return list(groups.values())
+
+
+# ─── Combining a group into one project ──────────────────────────────────────────────────
+
+
+def _financing(entry: dict) -> str | None:
+    amount = entry.get("financing_amount")
+    if amount is None:
+        return None
+    text = f"{entry.get('currency') or ''} {amount:,.0f}".strip()
+    return f"{text} ({entry['financing_note']})" if entry.get("financing_note") else text
+
+
+def _compatible(a: str, b: str) -> bool:
+    """Dates agree if one is a more precise form of the other ("2030" and "2030-06")."""
+    return a.startswith(b) or b.startswith(a)
+
+
+def _field_values(group: list[dict], field: str) -> list[dict]:
+    """Distinct values of a field, each with the sources that gave it."""
+    values: list[dict] = []
+    for entry in group:
+        value = _financing(entry) if field == "financing" else entry.get(field)
+        if not value:
+            continue
+        for existing in values:
+            if existing["value"] == value:
+                if entry["source_url"] not in existing["sources"]:
+                    existing["sources"].append(entry["source_url"])
+                break
+        else:
+            values.append({"value": value, "sources": [entry["source_url"]]})
+    return values
+
+
+def _disagree(field: str, values: list[dict]) -> bool:
+    if len(values) < 2:
+        return False
+    if field == "financing":
+        amounts = {v["value"].split(" (")[0] for v in values}  # notes may differ; amounts must not
+        return len(amounts) > 1
+    return any(not _compatible(a["value"], b["value"]) for a in values for b in values)
+
+
+def merge_group(group: list[dict]) -> dict:
+    """Combine every entry for one project into a single record."""
+    relevances = {e.get("relevance") for e in group}
+    evidence = []
+    for entry in group:
+        for item in entry.get("evidence", []):
+            if item not in evidence:
+                evidence.append(item)
+
+    record = {
+        "project_name": _best_name([e["project_name"] for e in group if e.get("project_name")] or ["(unnamed)"]),
+        "other_names": _distinct([e.get("project_name") for e in group]),
+        "project_ids": _distinct([e.get("project_id") for e in group]),
+        "category": _distinct([e.get("category") for e in group]),
+        "relevance": "direct" if "direct" in relevances else ("indirect" if "indirect" in relevances else None),
+        # Status changes over time: keep each stated status with its date, latest first.
+        "status": sorted(
+            ({"value": e["status"], "as_of": e.get("status_as_of"), "source": e["source_url"]}
+             for e in group if e.get("status")),
+            key=lambda s: s["as_of"] or "", reverse=True,
+        ),
+        "conflicts": [],
+        "sources": _distinct([e["source_url"] for e in group]),
+        "evidence": evidence,
+        "unmatched_evidence_count": sum(e.get("unmatched_evidence_count", 0) for e in group),
+        "verification_status": "needs_review",
+    }
+    for field in CONFLICT_FIELDS:
+        values = _field_values(group, field)
+        record[field] = values
+        if _disagree(field, values):
+            record["conflicts"].append(field)
+    for field in LIST_FIELDS:
+        record[field] = _distinct([v for e in group for v in e.get(field, [])])
+    return record
+
+
+# ─── Reading and writing ─────────────────────────────────────────────────────────────────
+
+
+def load_entries(path: Path) -> list[dict]:
+    """Flatten extract_projects.py output into one entry per project per document."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    documents = data if isinstance(data, list) else [data]
+    entries = []
+    for document in documents:
+        for project in document.get("projects", []):
+            if project.get("project_name") or project.get("project_id"):
+                entries.append({**project, "source_url": document["source_url"]})
+    return entries
+
+
+def write_csv(projects: list[dict], path: Path) -> None:
+    """One row per project. A value given by every source shows plainly; values that
+    differ show each with its source number, e.g. "2030 [1] | 2029 [2]"."""
+
+    def cell(values: list[dict], refs: dict[str, int]) -> str:
+        if not values:
+            return ""
+        if len(values) == 1:
+            return values[0]["value"]
+        return " | ".join(f"{v['value']} " + "".join(f"[{refs[s]}]" for s in v["sources"]) for v in values)
+
+    def dates(values: list[dict], refs: dict[str, int]) -> str:
+        if values and not _disagree("date", values):  # all compatible: show the most precise
+            return max((v["value"] for v in values), key=len)
+        return cell(values, refs)
+
+    columns = ["Category", "Project", "Project ID", "Approval date", "Start date", "End date", "Status",
+               "Financing", "Activities", "Digital elements", "Locations", "Funders", "Implementers",
+               "Conflicts", "Sources", "Relevance", "Evidence count", "Quotes not found", "Verification"]
+    with path.open("w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig so Excel reads accents
+        writer = csv.DictWriter(file, fieldnames=columns)
+        writer.writeheader()
+        for p in projects:
+            refs = {url: n for n, url in enumerate(p["sources"], start=1)}
+            status = " | ".join(
+                f"{s['value']}" + (f" (as of {s['as_of']})" if s["as_of"] else "") + f" [{refs[s['source']]}]"
+                for s in p["status"]
+            )
+            writer.writerow({
+                "Category": "; ".join(p["category"]),
+                "Project": p["project_name"],
+                "Project ID": "; ".join(p["project_ids"]),
+                "Approval date": dates(p["approval_date"], refs),
+                "Start date": dates(p["start_date"], refs),
+                "End date": dates(p["end_date"], refs),
+                "Status": status,
+                "Financing": cell(p["financing"], refs),
+                "Activities": "; ".join(p["components"]),
+                "Digital elements": "; ".join(p["digital_elements"]),
+                "Locations": "; ".join(p["locations"]),
+                "Funders": "; ".join(p["funders"]),
+                "Implementers": "; ".join(p["implementers"]),
+                "Conflicts": ", ".join(p["conflicts"]),
+                "Sources": " ".join(f"[{n}] {url}" for url, n in refs.items()),
+                "Relevance": p["relevance"],
+                "Evidence count": len(p["evidence"]),
+                "Quotes not found": p["unmatched_evidence_count"],
+                "Verification": p["verification_status"],
+            })
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Merge projects found across documents.")
+    parser.add_argument("--country", default="Cambodia", help="country folder (default: Cambodia)")
+    parser.add_argument("--input", type=Path, help="extraction JSON (default: extractions/projects.json)")
+    parser.add_argument("--include-indirect", action="store_true", help="keep projects where livestock is a minor part")
+    parser.add_argument("--out", type=Path, help="JSON output (default: merged/projects.json)")
+    parser.add_argument("--csv", type=Path, help="CSV output (default: merged/projects.csv)")
+    args = parser.parse_args()
+    args.input = args.input or extractions_dir(args.country) / "projects.json"
+    args.out = args.out or merged_dir(args.country) / "projects.json"
+    args.csv = args.csv or merged_dir(args.country) / "projects.csv"
+
+    try:
+        entries = load_entries(args.input)
+    except (OSError, json.JSONDecodeError, KeyError) as error:
+        sys.exit(f"Couldn't read {show(args.input)}: {getattr(error, 'strerror', None) or error}")
+
+    projects = [merge_group(g) for g in group_projects(entries)]
+    projects.sort(key=lambda p: (-len(p["sources"]), p["project_name"].lower()))
+
+    if not args.include_indirect:
+        indirect = [p for p in projects if p["relevance"] == "indirect"]
+        projects = [p for p in projects if p["relevance"] != "indirect"]
+        if indirect:
+            print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
+                  + ", ".join(p["project_name"] for p in indirect))
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.csv.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(projects, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_csv(projects, args.csv)
+    conflicted = sum(1 for p in projects if p["conflicts"])
+    print(f"{len(entries)} entries from documents -> {len(projects)} projects ({conflicted} with conflicting values)")
+    print(f"Saved {show(args.out)} and {show(args.csv)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -27,6 +27,8 @@ aim4scale-research-agent/
       source_triage.py      # step 1.5: score sources, pick which to read
       read_document.py      # step 2: read sources, extract organizations
       merge_organizations.py # step 3: one row per organization
+      extract_projects.py   # step 2 (projects): read sources, extract projects
+      merge_projects.py     # step 3 (projects): one row per project
     data/                   # generated, not committed
       cache/search/         # shared by all countries
       countries/<Country>/  # everything for one country
@@ -128,6 +130,28 @@ python src/merge_organizations.py --country Tajikistan
 
 Writes `merged/organizations.json` and `merged/organizations.csv`.
 
+**Projects: steps 2 and 3**
+
+```
+python src/source_triage.py --country Tajikistan --category Projects
+python src/extract_projects.py --country Tajikistan --limit 5
+python src/merge_projects.py --country Tajikistan
+```
+
+`extract_projects.py` reads `sources/projects_triaged.csv` (or `projects_sources.csv`) with the
+same reading and quote checking as step 2, and writes `extractions/projects.json`. Each project
+has separate fields for ID, funders, implementers, status (with the date it refers to), approval,
+start and end dates, financing, locations, components and digital elements; every quote names the
+field it supports. Project documents are long, so a source can take several Gemini calls.
+
+`merge_projects.py` matches projects by donor ID (World Bank P-numbers, ADB and IFAD IDs), then
+by name and acronym, never merging two different IDs. Where documents disagree on dates or
+financing it keeps every value with its source number (`2030 [1] | 2029-12 [2]`) and names the
+field in the Conflicts column. Status is listed with its date, latest first. Writes
+`merged/projects.json` and `merged/projects.csv` (Category, Project, Project ID, Approval date,
+Start date, End date, Status, Financing, Activities, Digital elements, Locations, Funders,
+Implementers, Conflicts, Sources).
+
 ## Status
 
 **Done**
@@ -140,7 +164,7 @@ Writes `merged/organizations.json` and `merged/organizations.csv`.
 
 **Not done**
 
-- Extraction for Projects and Digital records, verification, export to sheets (organizations are read and merged in steps 2–3).
+- Extraction for Digital records, verification, export to sheets (organizations and projects are extracted and merged in steps 2–3).
 - Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
 
 ## Next steps (in order)
