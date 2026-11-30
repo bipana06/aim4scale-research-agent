@@ -476,7 +476,6 @@ def download_pdfs(rows: list[dict], folder: str, country: str, max_mb: int = 50,
 
     with requests.Session() as session:
         for number, row in enumerate(pdfs, 1):
-            parsed = urlparse(row["url"])
             name = pdf_filename(row["url"])
             path = os.path.join(folder, name)
             if os.path.exists(path) and os.path.getsize(path) > 0:

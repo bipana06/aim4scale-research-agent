@@ -19,7 +19,7 @@ import merge_digital
 import merge_organizations
 import merge_projects
 from merge_organizations import name_keys
-from merge_projects import id_keys
+from merge_projects import donor_ids, id_keys, similar_names
 
 SHEETS = {
     "Organizations": {"table_rows": merge_organizations.table_rows, "columns": merge_organizations.COLUMNS,
@@ -39,22 +39,21 @@ class RecordError(ValueError):
 # ─── Matching a re-run's records to the rows already in the table ────────────────────────
 
 
-def identity(category: str, data: dict) -> tuple[set[str], set[str]]:
-    """(donor ID keys, name keys) a record is recognized by, using the merge step's rules."""
-    if category == "Projects":
-        ids = set().union(*(id_keys(i) for i in data.get("project_ids") or [])) if data.get("project_ids") else set()
-        names = [data.get("project_name")] + list(data.get("other_names") or [])
-    else:
-        ids = set()
-        field = SHEETS[category]["name_field"]
-        names = [data.get(field)] + list(data.get("other_names") or [])
-    return ids, set().union(*(name_keys(n) for n in names if n)) if any(names) else set()
+def identity(category: str, data: dict) -> dict:
+    """What a record is recognized by, using the merge step's rules."""
+    field = "project_name" if category == "Projects" else SHEETS[category]["name_field"]
+    names = [n for n in [data.get(field)] + list(data.get("other_names") or []) if n]
+    ids = set().union(*(id_keys(i) for i in data.get("project_ids") or [])) if category == "Projects" else set()
+    return {"ids": ids, "donor_ids": donor_ids(ids), "keys": set().union(*(name_keys(n) for n in names)) if names else set(),
+            "names": names, "fuzzy": category == "Projects"}
 
 
-def same_entity(a: tuple[set, set], b: tuple[set, set]) -> bool:
-    if a[0] and b[0]:
-        return bool(a[0] & b[0])  # two donor IDs decide; names never join different IDs
-    return bool(a[1] & b[1])
+def same_entity(a: dict, b: dict) -> bool:
+    if a["donor_ids"] and b["donor_ids"]:
+        return bool(a["donor_ids"] & b["donor_ids"])  # two donor IDs decide; names never join different IDs
+    if a["keys"] & b["keys"] or a["ids"] & b["ids"]:
+        return True
+    return a["fuzzy"] and any(similar_names(x, y) for x in a["names"] for y in b["names"])
 
 
 def _merge_evidence(new: list[dict], old: list[dict]) -> list[dict]:

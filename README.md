@@ -51,17 +51,29 @@ aim4scale-research-agent/
 
 ## One-time setup
 
-From the project folder:
+Works with Python 3.9 to 3.12+ (3.12 recommended; tested on 3.9.6 and 3.12.11). From the project folder:
 
 ```
-python3.12 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv venv            # or: uv venv --python 3.12 venv
+source venv/bin/activate           # Windows: venv\Scripts\activate
 pip install -r backend/requirements.txt
 cp backend/.env.example backend/.env    # then fill it in
 ```
 
+`backend/requirements.txt` gives minimum versions, so a newer Python gets newer libraries.
+For the exact versions this project was tested with, install `backend/requirements-lock.txt`
+instead. No Python? `uv` (https://docs.astral.sh/uv/) installs one: `uv venv --python 3.12 venv`.
+
 Put the service-account key in `credentials/` and point `GOOGLE_APPLICATION_CREDENTIALS` at it
 (`credentials/<file>.json`; relative paths are read from the project folder). Set `GEMINI_MODEL`
-to a model your Vertex project can use.
+to a model your Vertex project can use. Optional settings:
+
+- `GEMINI_TRIAGE_MODEL` (default `gemini-3.1-flash-lite`, falls back to `GEMINI_MODEL`): triage only
+  reads titles and snippets, so a flash-lite model is enough and far cheaper.
+- `GEMINI_THINKING_BUDGET`: caps hidden reasoning tokens per extraction call. Unset by default: in
+  a test on a 34-page project document a cap of 1024 saved 25% of tokens but found 20 instead of 27
+  organizations, so only set it if the evaluation (below) shows quality holds.
+- `DOCUMENT_RETENTION_DAYS` (default 15): how long downloaded PDFs are kept.
 
 ## Run everything at once
 
@@ -295,6 +307,40 @@ a clickable source link) and About. Close the file in Excel before rerunning.
 8. **`run_pipeline.py`:** run steps 0 to 8 for a country and sector in one command, with a human review pause before export.
 9. **`draft_report.py` (optional):** build a report from verified rows only, in the structure you used for Cambodia.
 10. **API and frontend:** add `backend/api/` (FastAPI) to start runs and read results, then a frontend (Streamlit first, a web app if colleagues need it).
+
+## Efficiency and token use
+
+Every Gemini call's tokens (input, output, thinking, cached) are counted per job, per step
+(`tokens_triage`, `tokens_extract`, ...) and per document (`llm_usage` in the extraction files);
+the job status and the pipeline's summary show them.
+
+How reading is kept cheap without weakening evidence:
+- Each document is fetched and parsed once per country (`cache/text/`, keyed by a hash of its
+  text), whatever category or session reads it. The same document under another URL or file
+  name is recognized by that hash and recorded as a duplicate, with no model call.
+- Extraction results are cached by content too, so another session reuses them.
+- Long documents (over 60k characters): only pages with sector terms (plus category terms) and
+  their neighbours, plus the first two pages, are sent; local-language terms from the profile
+  count. Quotes are still checked against the whole document.
+- Text is sent in chunks of about 40k characters (~10k tokens). The earlier 80k chunks failed
+  repeatedly on a long project document and bury mid-chunk content.
+- Triage uses a flash-lite model; login-walled and listing pages (tags, categories, search
+  results) are skipped without a call.
+- Every quote is marked `found` (in the document) and `mentions_entity` (the entity is named
+  in or near it); quotes that don't name it are listed under Needs review.
+
+## Evaluate against a manual research file
+
+```
+python src/evaluate.py --auto data/countries/Cambodia/sessions/<id>/Cambodia_research.xlsx \
+                       --manual ../documents/cambodia_manual_research.xlsx --out ../documents/eval_cambodia.xlsx
+```
+
+Works for any country's pair of workbooks. For each of Organizations, Projects and Digital it
+finds the sheet (or use `--sheet-map "Organizations=Stakeholders"`), finds the header row and
+name column, matches entities by name (acronyms, "The ...", fuzzy), and reports recall,
+missed entities, entities only in the automatic file, and agreement on shared columns
+(type, website, email, phone, dates, funders...). `--out` writes all of it to Excel.
 
 ## Tests
 

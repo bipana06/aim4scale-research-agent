@@ -104,8 +104,13 @@ def review_rows(sheet: str, records: list[dict], name_field: str) -> list[dict]:
             issues.append(f"{record['unmatched_evidence_count']} quote(s) not found in the source")
         if not record.get("evidence"):
             issues.append("no supporting quotes")
+        off_topic = sum(1 for e in record.get("evidence", []) if e.get("mentions_entity") is False)
+        if off_topic:
+            issues.append(f"{off_topic} quote(s) don't name it nearby; check they are about it")
         if record.get("conflicts"):
             issues.append("sources disagree on " + ", ".join(record["conflicts"]))
+        if record.get("relevance") == "indirect":
+            issues.append("only indirectly related to the sector")
         if record.get("origin") == merge_digital.FROM_PROJECT:
             issues.append("only mentioned in a project document; few details")
         if issues:

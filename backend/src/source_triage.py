@@ -23,13 +23,14 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from google.genai import errors, types
 from pydantic import BaseModel, Field, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.env import load_env, triage_model
+from common.env import gemini_model, load_env, triage_model
 from common.llm import get_client
 from common.paths import Workspace, show, sources_csv, triaged_csv
 from typing import Optional
@@ -41,6 +42,17 @@ UNREADABLE = "unreadable"
 # Sites that show a login wall instead of the page, so step 2 can never read them. Their
 # rows are marked read = no without a Gemini call; the snippet alone is not evidence.
 LOGIN_WALLED = ("facebook.com", "instagram.com", "linkedin.com", "x.com", "twitter.com", "tiktok.com")
+
+
+# Index pages (tag, category, archive, search results) list other pages but rarely describe
+# anything themselves; in tests they were read and yielded nothing.
+LISTING_PAGE = re.compile(r"/(tags?|category|categories|archives?|search|author|topics?)(/|$)|/page/\d+|[?&](s|q|search|page)=", re.I)
+
+
+def _listing_page(row: dict) -> bool:
+    from urllib.parse import urlparse
+    parsed = urlparse(row.get("url", ""))
+    return bool(LISTING_PAGE.search(parsed.path + ("?" + parsed.query if parsed.query else "")))
 
 
 def _login_walled(row: dict) -> bool:
@@ -170,6 +182,9 @@ def triage_rows(rows: list[dict], previous: dict[str, dict], country: str, secto
         if _login_walled(row):
             row.update(triage_score="0", triage_label=UNREADABLE,
                        triage_reason="Login-walled site; the page cannot be read")
+        elif _listing_page(row):
+            row.update(triage_score="1", triage_label="low",
+                       triage_reason="Index or listing page (tag, category, search); rarely describes anything itself")
         elif earlier:
             row.update({k: earlier[k] for k in ("triage_score", "triage_label", "triage_reason")})
         else:
@@ -182,7 +197,14 @@ def triage_rows(rows: list[dict], previous: dict[str, dict], country: str, secto
         batch = to_score[start:start + BATCH_SIZE]
         log(f"  scoring {start + 1}-{start + len(batch)} of {len(to_score)}")
         try:
-            scores = score_batch(model, batch, country, sector, category, focus)
+            try:
+                scores = score_batch(model, batch, country, sector, category, focus)
+            except errors.APIError as error:
+                if error.code not in (403, 404) or model == gemini_model():
+                    raise
+                log(f"  ! {model} is not available to this project; using {gemini_model()} for triage")
+                model = gemini_model()
+                scores = score_batch(model, batch, country, sector, category, focus)
             calls += 1
         except (errors.APIError, ValidationError, ValueError) as error:
             log(f"  ! batch failed, its rows stay unscored and are kept: {error}")

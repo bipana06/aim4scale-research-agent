@@ -44,6 +44,9 @@ def _is_acronym(text: str) -> bool:
     return 2 <= len(letters) <= 10 and letters.isupper()
 
 
+OFFICE_WORDS = re.compile(r"\b(country|office|mission|representation|delegation|team)\b", re.I)
+
+
 def name_keys(name: str) -> set[str]:
     """Every key an organization can be recognized by.
 
@@ -59,6 +62,12 @@ def name_keys(name: str) -> set[str]:
     for inside in re.findall(r"\(([^)]*)\)", name):          # "(MAFF)"
         if _is_acronym(inside):
             keys.add(_normalize(inside))
+    # A leading acronym names the parent body: "FAO Cambodia Country Office" -> "fao",
+    # "ADB Cambodia Resident Mission" -> "adb". Only when what follows is an office or
+    # place, so "WHO Collaborating Centre"-style names of other bodies are not swept in.
+    first, _, rest = full.partition(" ")
+    if _is_acronym(first) and rest and OFFICE_WORDS.search(rest):
+        keys.add(_normalize(first))
     return {k for k in keys if k}
 
 

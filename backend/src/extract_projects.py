@@ -23,10 +23,11 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from google import genai
-from google.genai import types
+
 from pydantic import BaseModel, ConfigDict, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
+from common.llm import structured_config
 from read_document import ExtractorSpec, _normalize, extract_source, extraction_cli  # shared step 2 engine
 
 # ─── What Gemini must return ─────────────────────────────────────────────────────────────
@@ -154,7 +155,7 @@ Search-result snippet (context only): {snippet or "(none)"}
     response = client.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=DocumentProjects),
+        config=structured_config(DocumentProjects),
     )
     if isinstance(response.parsed, DocumentProjects):
         return response.parsed
@@ -162,7 +163,8 @@ Search-result snippet (context only): {snippet or "(none)"}
         return DocumentProjects.model_validate(response.parsed)
     if response.text:
         return DocumentProjects.model_validate_json(response.text)
-    raise ValueError("Gemini returned no structured extraction.")
+    finish = response.candidates[0].finish_reason if response.candidates else "no candidates"
+    raise ValueError(f"Gemini returned no structured extraction (finish reason: {finish}).")
 
 
 # ─── Combining the chunks of one document ────────────────────────────────────────────────
@@ -218,7 +220,8 @@ def extract_projects(client: genai.Client, model: str, source_url: str, country:
     return extract_source(SPEC, client, model, source_url, country, sector, snippet, local_file)
 
 
-SPEC = ExtractorSpec("Projects", "projects", DocumentProjects, _extract_chunk, _merge_chunks)
+SPEC = ExtractorSpec("Projects", "projects", DocumentProjects, _extract_chunk, _merge_chunks,
+                     name_fields=("project_name", "project_id"), self_reference=True)
 
 
 # ─── Command line ────────────────────────────────────────────────────────────────────────

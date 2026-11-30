@@ -15,8 +15,9 @@ class Reporter:
     """Prints progress to stderr and keeps running counters.
 
     Counters used by the pipeline: sources_discovered, sources_to_read, pdfs_downloaded,
-    documents_processed, documents_failed, documents_cached, entities_extracted,
-    quotes_not_found, llm_calls.
+    documents_processed, documents_failed, documents_cached, documents_duplicate,
+    entities_extracted, quotes_not_found, llm_calls, and token counts: tokens_input,
+    tokens_output, tokens_thinking, tokens_cached, tokens_total and tokens_<step>.
     """
 
     def __init__(self, stream=None) -> None:
@@ -107,21 +108,35 @@ class _StdoutRouter:
 _install_lock = threading.Lock()
 
 
-class capture_prints:
-    """with capture_prints(reporter): ...  -> print() in this thread goes to reporter.log."""
+def current_reporter() -> Optional[Reporter]:
+    """The reporter of the job running in this thread (token counts go to it)."""
+    return getattr(_routes, "reporter", None)
 
-    def __init__(self, reporter: Reporter) -> None:
+
+class use_reporter:
+    """with use_reporter(reporter): ... -> this thread's LLM usage (and, while
+    capture_prints is active anywhere, its print() output) goes to reporter."""
+
+    def __init__(self, reporter: Optional[Reporter]) -> None:
         self.reporter = reporter
 
-    def __enter__(self) -> Reporter:
-        with _install_lock:
-            if not isinstance(sys.stdout, _StdoutRouter):
-                sys.stdout = _StdoutRouter(sys.stdout)
+    def __enter__(self):
+        self.previous = (getattr(_routes, "reporter", None), getattr(_routes, "buffer", ""))
         _routes.reporter, _routes.buffer = self.reporter, ""
         return self.reporter
 
     def __exit__(self, *exc) -> None:
         leftover = getattr(_routes, "buffer", "")
-        if leftover.strip():
+        if leftover.strip() and self.reporter is not None:
             self.reporter.log(leftover)
-        _routes.reporter, _routes.buffer = None, ""
+        _routes.reporter, _routes.buffer = self.previous
+
+
+class capture_prints(use_reporter):
+    """with capture_prints(reporter): ...  -> print() in this thread goes to reporter.log."""
+
+    def __enter__(self):
+        with _install_lock:
+            if not isinstance(sys.stdout, _StdoutRouter):
+                sys.stdout = _StdoutRouter(sys.stdout)
+        return super().__enter__()

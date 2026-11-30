@@ -37,7 +37,7 @@ from typing import Callable, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.env import load_env
 from common.paths import CATEGORIES, Workspace, canonical_category, relative_to_country
-from common.progress import Reporter
+from common.progress import Reporter, use_reporter
 
 import country_profile
 import export_sheets
@@ -93,6 +93,7 @@ class ResearchParams:
     use_search_cache: bool = True
     refresh_profile: bool = False
     export: bool = True             # the app exports from its own (edited) tables instead
+    include_indirect: bool = False  # keep indirectly related entities (flagged) in the tables
 
     def __post_init__(self) -> None:
         self.categories = [canonical_category(c) for c in self.categories]
@@ -146,6 +147,20 @@ def run_research(params: ResearchParams, workspace: Workspace,
     """Run every step for params in workspace. Failures of single documents or categories
     are recorded and the run carries on; returns a summary for the job record."""
     reporter = reporter or Reporter()
+    with use_reporter(reporter):  # Gemini token usage in this thread is counted on reporter
+        summary = _run(params, workspace, reporter)
+    summary["counters"] = dict(reporter.counters)
+    summary["failures"] = list(reporter.failures)
+    return summary
+
+
+def _local_terms(profile: dict) -> list[str]:
+    """Sector words in the country's own languages (from the profile), so page selection
+    also keeps relevant pages of documents not written in English."""
+    return [t["term"] for t in profile.get("local_sector_terms") or [] if t.get("term")]
+
+
+def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> dict:
     summary: dict = {"params": asdict(params), "workspace": str(workspace.root), "categories": {}}
     cats = params.categories
     for category in cats:
@@ -153,6 +168,7 @@ def run_research(params: ResearchParams, workspace: Workspace,
 
     # 0. Profile: shared by all sessions of the country, built once.
     reporter.step("profile", STEPS[0][1])
+    profile: dict = {}
     try:
         path, profile, built = country_profile.ensure_profile(params.country, params.sector,
                                                               params.refresh_profile)
@@ -234,7 +250,7 @@ def run_research(params: ResearchParams, workspace: Workspace,
                 EXTRACTORS[category], workspace, sector=params.sector,
                 limit=params.max_sources, model=params.model, workers=params.workers,
                 stop_when=lambda results, count=count: count(results) >= target,
-                reporter=reporter)
+                extra_terms=_local_terms(profile), reporter=reporter)
         except Exception as error:
             reporter.failure(f"{category} extraction", f"{type(error).__name__}: {error}")
             continue
@@ -254,10 +270,14 @@ def run_research(params: ResearchParams, workspace: Workspace,
         key = EXTRACTORS[category].items_key
         quotes = sum(len(e.get("evidence", [])) for r in ok for e in r[key])
         missing = sum(r.get("unmatched_evidence_count", 0) for r in ok)
+        off_topic = sum(1 for r in ok for e in r[key] for item in e.get("evidence", [])
+                        if item.get("mentions_entity") is False)
         summary["categories"][category].update(documents_read=len(ok),
                                                documents_failed=len(results) - len(ok),
-                                               quotes=quotes, quotes_not_found=missing)
-        reporter.log(f"{category}: {quotes} quotes checked, {missing} not found in their source")
+                                               quotes=quotes, quotes_not_found=missing,
+                                               quotes_not_naming_entity=off_topic)
+        reporter.log(f"{category}: {quotes} quotes checked, {missing} not found in their source, "
+                     f"{off_topic} found but not naming the entity (flagged for review)")
 
     # 3. Merge.
     reporter.step("merge", STEPS[6][1])
@@ -265,7 +285,7 @@ def run_research(params: ResearchParams, workspace: Workspace,
               "Digital": merge_digital.run_merge}
     for category in cats:
         try:
-            records, left_out = merges[category](workspace)
+            records, left_out = merges[category](workspace, include_indirect=params.include_indirect)
         except Exception as error:
             reporter.failure(f"{category} merge", f"{type(error).__name__}: {error}")
             continue
@@ -274,8 +294,6 @@ def run_research(params: ResearchParams, workspace: Workspace,
 
     # 4. Export.
     if not params.export:
-        summary["counters"] = dict(reporter.counters)
-        summary["failures"] = list(reporter.failures)
         return summary
     reporter.step("export", STEPS[7][1])
     try:
@@ -285,9 +303,6 @@ def run_research(params: ResearchParams, workspace: Workspace,
         reporter.log(f"Saved {output.name}: {counts['rows']}")
     except Exception as error:
         reporter.failure("export", f"{type(error).__name__}: {error}")
-
-    summary["counters"] = dict(reporter.counters)
-    summary["failures"] = list(reporter.failures)
     return summary
 
 

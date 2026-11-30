@@ -45,17 +45,57 @@ ID_PATTERNS = [
 
 
 def id_keys(project_id: Optional[str]) -> set[str]:
-    """Matching keys for a donor ID, ignoring how it's written around the number."""
+    """Matching keys for a project ID, ignoring how it's written around the number.
+
+    Recognized donor project IDs give "WB:P180535" style keys. Anything else (a loan, grant
+    or credit number such as "Grant No. TF0C7108") gives an "ID:" key: it can still link
+    two entries that share it, but it never keeps projects apart (see donor_ids).
+    """
     if not project_id:
         return set()
     keys = {f"{donor}:{m.group(0).upper()}" for pattern, donor in ID_PATTERNS for m in pattern.finditer(project_id)}
     return keys or {"ID:" + _normalize(project_id)}
 
 
+def donor_ids(keys: set[str]) -> set[str]:
+    """Only recognized donor project IDs decide that two projects are different."""
+    return {k for k in keys if not k.startswith("ID:")}
+
+
+# Words that say nothing about which project it is.
+NAME_STOPWORDS = {"the", "of", "and", "for", "in", "to", "a", "an", "on", "project", "projects", "program",
+                  "programme", "phase", "support", "cambodia", "kingdom", "royal"}
+PHASE = re.compile(r"\b(phase\s*(?:[ivx]+|\d+)|[ivx]+$|\d{4}|ii|iii|iv)\b", re.I)
+
+
+def name_tokens(name: str) -> set[str]:
+    """Significant words of a project name, singular, with hyphens split ("value-chain" ->
+    value, chain). Used for fuzzy matching of the names different donors give one project."""
+    words = re.findall(r"[a-z0-9]+", re.sub(r"\([^)]*\)", " ", name.lower()))
+    return {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in words if w not in NAME_STOPWORDS}
+
+
+def _phases(name: str) -> set[str]:
+    return {m.group(0).lower().replace(" ", "") for m in PHASE.finditer(name or "")}
+
+
+def similar_names(a: str, b: str) -> bool:
+    """Same project under two names, e.g. the ADB and AIIB names of one co-financed project.
+
+    Most of the shorter name's significant words (at least 5 of them) must appear in the
+    longer one, and the names must not name different phases or years.
+    """
+    ta, tb = name_tokens(a), name_tokens(b)
+    small = min(len(ta), len(tb))
+    if small < 5 or _phases(a) != _phases(b):
+        return False
+    return len(ta & tb) / small >= 0.85
+
+
 def group_projects(entries: list[dict]) -> list[list[dict]]:
-    """Group entries that share an ID or a name key, never joining two different IDs."""
+    """Group entries that share an ID or a name, never joining two different donor IDs."""
     parent = list(range(len(entries)))
-    ids = [id_keys(e.get("project_id")) for e in entries]  # IDs held by each group's root
+    ids = [donor_ids(id_keys(e.get("project_id"))) for e in entries]  # donor IDs held by each group's root
 
     def root(i: int) -> int:
         while parent[i] != i:
@@ -74,13 +114,18 @@ def group_projects(entries: list[dict]) -> list[list[dict]]:
 
     owner: dict[str, int] = {}
     for i, entry in enumerate(entries):  # IDs first, so ID matches win over name matches
-        for key in id_keys(entry.get("project_id")):
+        for key in sorted(id_keys(entry.get("project_id")), key=lambda k: k.startswith("ID:")):
             owner.setdefault(key, i)
             join(owner[key], i)
     for i, entry in enumerate(entries):
         for key in name_keys(entry.get("project_name") or ""):
             owner.setdefault("NAME:" + key, i)
             join(owner["NAME:" + key], i)
+    names = [e.get("project_name") or "" for e in entries]
+    for i in range(len(entries)):  # fuzzy names last, still blocked by different donor IDs
+        for j in range(i + 1, len(entries)):
+            if root(i) != root(j) and similar_names(names[i], names[j]):
+                join(i, j)
 
     groups: dict[int, list[dict]] = {}
     for i, entry in enumerate(entries):

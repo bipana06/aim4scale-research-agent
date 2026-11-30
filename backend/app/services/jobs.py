@@ -165,6 +165,7 @@ class JobManager:
                 raise JobConflict("This session already has research running; wait for it or cancel it.")
             job_id, stamp = new_id(), now()
             params.export = False  # exported from the edited tables after syncing
+            params.include_indirect = True  # shown flagged in the tables rather than hidden
             steps = [{"key": k, "label": label, "status": "pending", "started_at": None, "finished_at": None}
                      for k, label in pipeline.STEPS]
             with connect() as conn:

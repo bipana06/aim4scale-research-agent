@@ -31,10 +31,14 @@ def gemini_model() -> str:
     return os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
 
 
+DEFAULT_TRIAGE_MODEL = "gemini-3.1-flash-lite"
+
+
 def triage_model() -> str:
-    """Model for triage, which only scores titles and snippets: GEMINI_TRIAGE_MODEL when set
-    (a flash model is usually enough and much cheaper), else GEMINI_MODEL."""
-    return os.environ.get("GEMINI_TRIAGE_MODEL") or gemini_model()
+    """Model for triage, which only scores titles and snippets: GEMINI_TRIAGE_MODEL when set,
+    else a flash-lite model (no thinking tokens, far cheaper and faster than pro). Triage
+    falls back to GEMINI_MODEL if the project can't use it."""
+    return os.environ.get("GEMINI_TRIAGE_MODEL") or DEFAULT_TRIAGE_MODEL
 
 
 def gemini_location() -> str:

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -32,19 +33,19 @@ import httpx
 import pymupdf
 from bs4 import BeautifulSoup
 from google import genai
-from google.genai import errors, types
+from google.genai import errors
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.env import gemini_model, load_env
-from common.llm import get_client
+from common.llm import document_usage, get_client, structured_config
 from common.paths import Workspace, extractions_dir, resolve_local_path, show
-from common.progress import Reporter
+from common.progress import Reporter, use_reporter
 
 USER_AGENT = "aim4scale-research-agent/0.1"
 TIMEOUT_SECONDS = 60
 REDIRECT_TIMEOUT_SECONDS = 15
-MAX_CHARS_PER_CHUNK = 80_000
+MAX_CHARS_PER_CHUNK = 40_000  # ~10k tokens: smaller prompts keep the model's attention on every part
 CHUNK_OVERLAP_CHARS = 500
 NOISE_TAGS = ["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg"]
 
@@ -291,10 +292,7 @@ Search-result snippet (context only): {snippet or "(none)"}
     response = client.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=DocumentExtraction,
-        ),
+        config=structured_config(DocumentExtraction),
     )
     if isinstance(response.parsed, DocumentExtraction):
         return response.parsed
@@ -302,7 +300,8 @@ Search-result snippet (context only): {snippet or "(none)"}
         return DocumentExtraction.model_validate(response.parsed)
     if response.text:
         return DocumentExtraction.model_validate_json(response.text)
-    raise ValueError("Gemini returned no structured extraction.")
+    finish = response.candidates[0].finish_reason if response.candidates else "no candidates"
+    raise ValueError(f"Gemini returned no structured extraction (finish reason: {finish}).")
 
 
 def _normalize(text: str) -> str:
@@ -374,35 +373,69 @@ def _merge_extractions(extractions: list[DocumentExtraction]) -> list[Organizati
     return list(merged.values())
 
 
-def _check_evidence(
-    organization: OrganizationExtraction,
-    pages: list[dict[str, Union[int, str, None]]],
-    source_url: str,
-) -> int:
-    """Set each evidence URL, confirm its quote is in the document, and fix a wrong page.
+def _name_patterns(names: list[str]) -> list[re.Pattern]:
+    """Ways a quote's surroundings can name the entity: the full name (without "(...)" and a
+    leading "The"), acronyms in brackets, and a leading acronym ("FAO Cambodia Office")."""
+    patterns = []
+    for name in names:
+        if not name:
+            continue
+        full = re.sub(r"\s*\([^)]*\)", "", name).strip()
+        full = re.sub(r"^the\s+", "", full, flags=re.I)
+        if len(full) >= 4:
+            patterns.append(re.compile(r"\s+".join(map(re.escape, full.lower().split()))))
+        acronyms = re.findall(r"\(([^)]*)\)", name) + [full.split(" ")[0]]
+        for acronym in acronyms:
+            letters = re.sub(r"[^A-Za-z0-9-]", "", acronym)
+            if 2 <= len(letters) <= 12 and letters.upper() == letters and any(c.isalpha() for c in letters):
+                patterns.append(re.compile(rf"\b{re.escape(letters.lower())}\b"))
+    return patterns
 
-    The cited page is searched first, then every page. A quote found on a webpage counts as
-    found even though a webpage has no page number.
 
-    Returns:
-        How many quotes weren't found anywhere in the document's text.
+QUOTE_WINDOW_CHARS = 600  # how far around a quote to look for the entity's name
+OWN_DOCUMENT_WORDS = re.compile(r"\b(the|this)\s+(project|programme|program|platform|system|app|application)\b")
+
+
+def verify_evidence(record: dict, pages: list[dict], source_url: str, names: list[str],
+                    allow_self_reference: bool = False) -> tuple[int, int]:
+    """Check every quote of one extracted record (a dict) against the document text.
+
+    Each evidence item gets:
+      found            the quote is in the document (cited page searched first; page fixed)
+      mentions_entity  the entity's name or acronym appears in or near the quote. A quote can
+                       be real but about something else ("demand for meat is growing" cited
+                       for a bank); those are flagged for review rather than dropped.
+    allow_self_reference: "the Project" counts as naming it (a project's own documents).
+    Returns (quotes not found, quotes found that don't mention the entity).
     """
-    unmatched = 0
-    for item in organization.evidence:
-        item.source_url = source_url
-        quote = _normalize(item.supporting_text)
-        cited = [p for p in pages if p["page"] == item.page]
-        others = [p for p in pages if p["page"] != item.page]
-        found = False
-        if quote:
-            for page in cited + others:
-                if quote in _normalize(str(page["text"])):
-                    item.page = page["page"]
-                    found = True
-                    break
-        if not found:
-            unmatched += 1
-    return unmatched
+    patterns = _name_patterns(names)
+    lowered = {id(p): str(p["text"]).lower() for p in pages}
+    normalized = {id(p): _normalize(str(p["text"])) for p in pages}
+    not_found = unsupported = 0
+    for item in record.get("evidence", []):
+        item["source_url"] = source_url
+        quote = _normalize(item.get("supporting_text") or "")
+        cited = [p for p in pages if p["page"] == item.get("page")]
+        others = [p for p in pages if p["page"] != item.get("page")]
+        hit = next((p for p in cited + others if quote and quote in normalized[id(p)]), None)
+        item["found"] = hit is not None
+        if hit is None:
+            item["mentions_entity"] = None
+            not_found += 1
+            continue
+        item["page"] = hit["page"]
+        text = lowered[id(hit)]
+        # Locate the quote in the raw page text by its first words to take a window around it.
+        first_words = " ".join((item.get("supporting_text") or "").lower().split()[:6])
+        at = text.find(first_words) if first_words else -1
+        window = text if at < 0 else text[max(0, at - QUOTE_WINDOW_CHARS): at + len(item["supporting_text"]) + QUOTE_WINDOW_CHARS]
+        window = " ".join(window.split())
+        mentions = any(p.search(window) for p in patterns) or (
+            allow_self_reference and bool(OWN_DOCUMENT_WORDS.search(window)))
+        item["mentions_entity"] = mentions
+        if not mentions:
+            unsupported += 1
+    return not_found, unsupported
 
 
 def _clean_organization(organization: OrganizationExtraction) -> None:
@@ -438,7 +471,9 @@ class ExtractorSpec:
     items_key: the list in each result holding the extracted records ("organizations",
     "projects" or "tools"). extract_chunk asks Gemini about one chunk of text and returns
     the document schema; merge_chunks folds the chunks of one document into one record per
-    entity; postprocess tidies a record after its quotes are checked.
+    entity; postprocess tidies a record after its quotes are checked. name_fields name the
+    entity (used to check that each quote is about it); self_reference allows "the Project"
+    to count as naming it.
     """
 
     category: str
@@ -447,13 +482,17 @@ class ExtractorSpec:
     extract_chunk: Callable[..., BaseModel]
     merge_chunks: Callable[[list], list]
     postprocess: Optional[Callable[[BaseModel], None]] = None
+    name_fields: tuple = ("organization_name",)
+    self_reference: bool = False
 
     @property
     def version(self) -> str:
-        """Fingerprint of the prompt and schema. Editing either changes it, so cached
-        results produced by an older prompt are never reused."""
+        """Fingerprint of the prompt, schema and reading settings. Changing any of them
+        changes it, so results produced under older settings are never reused."""
         text = (inspect.getsource(self.extract_chunk) + inspect.getsource(self.merge_chunks)
-                + json.dumps(self.schema.model_json_schema(), sort_keys=True))
+                + json.dumps(self.schema.model_json_schema(), sort_keys=True)
+                + inspect.getsource(select_pages) + inspect.getsource(_chunks)
+                + f"{MAX_CHARS_PER_CHUNK}|{FILTER_MIN_CHARS}|{CATEGORY_TERMS}|{SECTOR_TERMS}")
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
@@ -479,7 +518,8 @@ def _call_with_retry(call: Callable[[], BaseModel], reporter: Optional[Reporter]
             if error.code not in RETRY_CODES or attempt == LLM_ATTEMPTS:
                 raise
             wait_seconds = 5 * 2 ** (attempt - 1)
-        except ValidationError:
+        except (ValidationError, ValueError):
+            # Malformed or empty structured output: usually a one-off, so retry once.
             if attempt >= 2:
                 raise
             wait_seconds = 1
@@ -489,29 +529,102 @@ def _call_with_retry(call: Callable[[], BaseModel], reporter: Optional[Reporter]
     raise AssertionError("unreachable")
 
 
-def extract_source(
-    spec: ExtractorSpec,
-    client: genai.Client,
-    model: str,
-    source_url: str,
-    country: str,
-    sector: str = "Livestock",
-    snippet: str = "",
-    local_file: Optional[Path] = None,
-    reporter: Optional[Reporter] = None,
-) -> dict:
-    """Read one source, extract every record of spec's kind, and check every quote.
+# ─── Choosing which pages of a long document the model reads ─────────────────────────────
+#
+# Long reports (project appraisals, sector reviews) are mostly annexes, financial tables
+# and procurement plans. Sending every page costs tokens and buries the relevant pages in
+# the middle of long prompts, where models attend least. Pages are scored with cheap
+# keyword matching and only relevant pages (plus their neighbours and the opening pages)
+# are sent. Short documents are always sent whole. Quotes are still checked against the
+# full text, so filtering can lose recall but never lets an unsupported quote through.
 
-    The document is read once; long documents are split into labelled chunks (one Gemini
-    call each) and the chunk results are combined per entity before quotes are checked
-    against the full text.
+FILTER_MIN_CHARS = 60_000  # documents shorter than this are read whole
+OPENING_PAGES = 2          # title, summary and data sheet usually sit here
+SECTOR_TERMS = {
+    "livestock": ["livestock", "cattle", "buffalo", "pig", "swine", "poultry", "chicken", "duck", "goat",
+                  "sheep", "animal", "veterinar", "vaccin", "dairy", "milk", "meat", "feed", "fodder",
+                  "forage", "pasture", "herd", "husbandry", "slaughter", "zoonos", "one health"],
+}
+CATEGORY_TERMS = {
+    "Organizations": ["ministry", "department", "directorate", "agency", "association", "cooperative",
+                      "ngo", "organization", "organisation", "institute", "university", "foundation",
+                      "bank", "fund", "partner", "implemented by", "office", "authority", "council"],
+    "Projects": ["project", "programme", "program", "component", "financing", "grant", "loan", "credit",
+                 "budget", "implementation", "beneficiar", "approved", "closing", "outcome", "us$", "million"],
+    "Digital": ["digital", "app ", "application", "mobile", "sms", "platform", "database", "information system",
+                "software", "online", "ict", "hotline", "dashboard", "e-", "web", "electronic", "tablet"],
+}
+
+
+def _terms_found(text: str, terms: list[str]) -> int:
+    return sum(1 for term in terms if term in text)
+
+
+def select_pages(pages: list[dict], category: str, sector: str,
+                 extra_terms: Optional[list[str]] = None) -> list[dict]:
+    """The pages worth sending to the model for one category (all pages if the document is
+    short or is a webpage)."""
+    total = sum(len(str(p["text"])) for p in pages)
+    if total <= FILTER_MIN_CHARS or len(pages) <= OPENING_PAGES + 1:
+        return pages
+    sector_terms = SECTOR_TERMS.get(sector.lower(), [sector.lower()]) + [t.lower() for t in extra_terms or []]
+    category_terms = CATEGORY_TERMS.get(category, [])
+    keep = set(range(min(OPENING_PAGES, len(pages))))
+    for i, page in enumerate(pages):
+        text = str(page["text"]).lower()
+        sector_hits = _terms_found(text, sector_terms)
+        if (sector_hits and _terms_found(text, category_terms)) or sector_hits >= 3:
+            keep.update({i - 1, i, i + 1})  # neighbours: a passage often continues across pages
+    return [pages[i] for i in sorted(keep) if 0 <= i < len(pages)]
+
+
+# ─── The document store: each document fetched and parsed once ───────────────────────────
+
+
+def content_hash(pages: list[dict]) -> str:
+    """Identity of a document's content: the same report at two URLs (or re-uploaded under a
+    new name) has the same text and so the same hash."""
+    text = "\n".join(_normalize(str(p["text"])) for p in pages)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _text_cache(workspace: Workspace) -> Path:
+    return workspace.country_root / "cache" / "text"
+
+
+def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = None,
+                  use_cache: bool = True) -> dict:
+    """read_document() with a per-country text cache, adding "content_hash".
+
+    The parsed pages are kept in cache/text/<hash>.json and each URL points to its hash, so
+    a document is downloaded and parsed once however many categories or sessions read it.
+    Extracted text is kept when downloaded PDFs expire.
     """
-    document = read_document(source_url, local_file)
-    chunks = _chunks(document["pages"])
+    folder = _text_cache(workspace)
+    link = folder / "urls" / (hashlib.sha256(url.encode()).hexdigest()[:32] + ".txt")
+    if use_cache and link.exists():
+        cached = folder / f"{link.read_text().strip()}.json"
+        if cached.exists():
+            return json.loads(cached.read_text(encoding="utf-8"))
+    document = read_document(url, local_file)
+    document["content_hash"] = content_hash(document["pages"])
+    if any(str(p["text"]).strip() for p in document["pages"]):  # never cache an empty read
+        link.parent.mkdir(parents=True, exist_ok=True)
+        (folder / f"{document['content_hash']}.json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        link.write_text(document["content_hash"])
+    return document
+
+
+def extract_from_document(spec: ExtractorSpec, client, model: str, document: dict, source_url: str,
+                          country: str, sector: str = "Livestock", snippet: str = "",
+                          reporter: Optional[Reporter] = None, extra_terms: Optional[list[str]] = None) -> dict:
+    """Extract every record of spec's kind from a document that has already been read."""
+    pages = document["pages"]
+    selected = select_pages(pages, spec.category, sector, extra_terms)
+    chunks = _chunks(selected)
     if not chunks:
-        if document["kind"] == "pdf" and document["pages"]:
-            raise ValueError(f"No text layer in this {len(document['pages'])}-page PDF; "
-                             "it is probably scanned and needs OCR.")
+        if document["kind"] == "pdf" and pages:
+            raise ValueError(f"No text layer in this {len(pages)}-page PDF; it is probably scanned and needs OCR.")
         raise ValueError("No readable text was extracted from this source.")
 
     extractions = [
@@ -524,18 +637,33 @@ def extract_source(
     ]
     records = []
     for record in spec.merge_chunks(extractions):
-        unmatched = _check_evidence(record, document["pages"], source_url)
         if spec.postprocess:
             spec.postprocess(record)
-        records.append({**record.model_dump(), "unmatched_evidence_count": unmatched})
+        data = record.model_dump()
+        names = [data.get(field) for field in spec.name_fields if data.get(field)]
+        not_found, unsupported = verify_evidence(data, pages, source_url, names, spec.self_reference)
+        records.append({**data, "unmatched_evidence_count": not_found, "unsupported_evidence_count": unsupported})
 
     return {
         "source_url": source_url,
         "document_title": document["title"],
         "document_kind": document["kind"],
+        "content_hash": document.get("content_hash"),
+        "pages_total": len(pages),
+        "pages_sent": len(selected),
+        "chunks": len(chunks),
         spec.items_key: records,
         "unmatched_evidence_count": sum(r["unmatched_evidence_count"] for r in records),
     }
+
+
+def extract_source(spec: ExtractorSpec, client, model: str, source_url: str, country: str,
+                   sector: str = "Livestock", snippet: str = "", local_file: Optional[Path] = None,
+                   reporter: Optional[Reporter] = None) -> dict:
+    """Read one source (no cache) and extract from it; used for single documents."""
+    document = read_document(source_url, local_file)
+    document["content_hash"] = content_hash(document["pages"])
+    return extract_from_document(spec, client, model, document, source_url, country, sector, snippet, reporter)
 
 
 def read_csv_sources(path: Path, limit: Optional[int] = None) -> list[dict[str, str]]:
@@ -571,17 +699,32 @@ def load_results(path: Path) -> list[dict]:
     return data if isinstance(data, list) else [data]
 
 
-def _cache_file(spec: ExtractorSpec, version: str, workspace: Workspace, model: str, sector: str, url: str) -> Path:
-    key = hashlib.sha256(f"{version}|{model}|{workspace.country}|{sector}|{url}".encode()).hexdigest()
+def _cache_file(spec: ExtractorSpec, version: str, workspace: Workspace, model: str, sector: str, doc_hash: str) -> Path:
+    key = hashlib.sha256(f"{version}|{model}|{workspace.country}|{sector}|{doc_hash}".encode()).hexdigest()
     return workspace.extraction_cache_dir / spec.category.lower() / f"{key}.json"
 
 
+def _with_url(result: dict, url: str) -> dict:
+    """A cached result for the same content found at another URL, pointed at this URL."""
+    result = json.loads(json.dumps(result))
+    result["source_url"] = url
+    for record in result.get("organizations", []) + result.get("projects", []) + result.get("tools", []):
+        for item in record.get("evidence", []):
+            item["source_url"] = url
+    return result
+
+
 def _summary(spec: ExtractorSpec, result: dict) -> str:
+    if result.get("duplicate_of"):
+        return f"same content as {result['duplicate_of']}; not read again"
     records = result[spec.items_key]
     direct = sum(1 for r in records if r.get("relevance") == "direct")
     evidence = sum(len(r.get("evidence", [])) for r in records)
-    return (f"{len(records)} {spec.items_key} ({direct} direct); evidence: {evidence}; "
-            f"quotes not found: {result['unmatched_evidence_count']}")
+    usage = result.get("llm_usage") or {}
+    pages = f"pages {result['pages_sent']}/{result['pages_total']}; " if result.get("pages_total") else ""
+    tokens = f"; tokens {usage.get('tokens_total', 0):,}" if usage else ""
+    return (f"{len(records)} {spec.items_key} ({direct} direct); {pages}evidence: {evidence}; "
+            f"quotes not found: {result['unmatched_evidence_count']}{tokens}")
 
 
 def run_extraction(
@@ -596,19 +739,24 @@ def run_extraction(
     workers: int = 3,
     use_cache: bool = True,
     stop_when: Optional[Callable[[list[dict]], bool]] = None,
+    extra_terms: Optional[list[str]] = None,
     reporter: Optional[Reporter] = None,
 ) -> list[dict]:
     """Step 2 for one category: read the source list best first and extract records.
 
     Token-saving rules, none of which weakens the evidence checks:
-    - Sources already extracted successfully in this workspace are skipped (rerunning or
-      expanding research only reads new sources); failed ones are retried.
-    - A source another session of the same country already extracted with the same prompt,
-      model and sector is copied from the country's extraction cache instead of re-read.
+    - Each document is fetched and parsed once per country (text cache by content hash).
+    - Sources already extracted in this workspace are skipped; failed ones are retried.
+    - A document whose content was already read under another URL is recorded as a
+      duplicate of it, with no model call.
+    - A document another session of the country extracted with the same prompt, model,
+      sector and settings is copied from the extraction cache (keyed by content, not URL).
+    - Long documents: only the relevant pages are sent (select_pages).
     - limit caps how many new sources are read; stop_when (given all results so far) ends
       the run early, e.g. once the target number of entities is reached.
-    Up to `workers` sources are read at once. Results are saved after every source, so a
-    stopped run keeps its work. Returns every result in the output file.
+    Up to `workers` documents are read at once (separate calls; one document's pages never
+    share a prompt with another's). Results are saved after every source. Returns every
+    result in the output file.
     """
     reporter = reporter or Reporter()
     output = output or workspace.extractions_file(spec.category)
@@ -635,23 +783,44 @@ def run_extraction(
 
     client = get_client()  # created once here, then shared by the worker threads
     version = spec.version  # reads the prompt's source code, so compute it once per run
+    claim_lock = threading.Lock()
+    # content hash -> URL that holds it, so the same content is only ever read once
+    claimed = {r["content_hash"]: r["source_url"] for r in results if r.get("content_hash") and "error" not in r}
 
     def work(row: dict) -> dict:
         url = row["url"].strip()
         row_sector = sector or row.get("sector", "").strip() or "Livestock"
-        cache = _cache_file(spec, version, workspace, model, row_sector, url)
-        if use_cache and cache.exists():
-            reporter.add("documents_cached")
-            return json.loads(cache.read_text(encoding="utf-8"))
-        local_file = resolve_local_path(workspace.country, row.get("local_path", "").strip())
-        try:
-            result = extract_source(spec, client, model, url, workspace.country, row_sector,
-                                    row.get("snippet", "").strip(), local_file, reporter)
-        except Exception as error:  # one bad document must never stop the run
-            return {"source_url": url, "error": f"{type(error).__name__}: {error}"}
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        return result
+        with use_reporter(reporter), document_usage() as usage:
+            try:
+                local_file = resolve_local_path(workspace.country, row.get("local_path", "").strip())
+                document = load_document(workspace, url, local_file, use_cache)
+            except Exception as error:  # one bad document must never stop the run
+                return {"source_url": url, "error": f"{type(error).__name__}: {error}"}
+            doc_hash = document["content_hash"]
+            with claim_lock:
+                first = claimed.get(doc_hash)
+                if first is None:
+                    claimed[doc_hash] = url
+            if first is not None and first != url:
+                reporter.add("documents_duplicate")
+                return {"source_url": url, "duplicate_of": first, "document_title": document["title"],
+                        "document_kind": document["kind"], "content_hash": doc_hash,
+                        spec.items_key: [], "unmatched_evidence_count": 0}
+            cache = _cache_file(spec, version, workspace, model, row_sector, doc_hash)
+            if use_cache and cache.exists():
+                reporter.add("documents_cached")
+                return _with_url(json.loads(cache.read_text(encoding="utf-8")), url)
+            try:
+                result = extract_from_document(spec, client, model, document, url, workspace.country, row_sector,
+                                               row.get("snippet", "").strip(), reporter, extra_terms)
+            except Exception as error:
+                with claim_lock:
+                    claimed.pop(doc_hash, None)  # let another URL with this content try
+                return {"source_url": url, "content_hash": doc_hash, "error": f"{type(error).__name__}: {error}"}
+            result["llm_usage"] = dict(usage)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            return result
 
     pending = iter(todo)
     running: dict = {}
@@ -678,6 +847,8 @@ def run_extraction(
                 else:
                     reporter.add("documents_processed")
                     reporter.add("quotes_not_found", result["unmatched_evidence_count"])
+                    reporter.add("pages_total", result.get("pages_total", 0))
+                    reporter.add("pages_sent", result.get("pages_sent", 0))
                     reporter.log(f"  {url}\n    {_summary(spec, result)}")
                 _save(results, output, single=False)
                 if not stopped and (reporter.cancelled() or (stop_when and stop_when(results))):

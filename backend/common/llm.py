@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -16,12 +17,92 @@ from google import genai
 from google.genai import types
 
 from common.env import gemini_location, gemini_model
+from common.progress import current_reporter
 
 # Thinking models return a "thought_signature" part next to the JSON; the SDK logs a
 # warning for every such response. The JSON is still read correctly, so hide the noise.
 logging.getLogger("google_genai.types").setLevel(logging.ERROR)
 
 _client = None
+
+
+_usage_scope = threading.local()
+
+USAGE_FIELDS = {  # usage_metadata attribute -> counter
+    "prompt_token_count": "tokens_input",
+    "candidates_token_count": "tokens_output",
+    "thoughts_token_count": "tokens_thinking",
+    "cached_content_token_count": "tokens_cached",
+    "total_token_count": "tokens_total",
+}
+
+
+def record_usage(response) -> dict:
+    """Add a response's token counts to the job running in this thread (if any) and to the
+    document being read (if any). Returns the counts."""
+    meta = getattr(response, "usage_metadata", None)
+    usage = {counter: int(getattr(meta, field, 0) or 0) for field, counter in USAGE_FIELDS.items()} if meta else {}
+    reporter = current_reporter()
+    if reporter is not None and usage:
+        for counter, value in usage.items():
+            reporter.add(counter, value)
+        if reporter.current_step:
+            reporter.add(f"tokens_{reporter.current_step}", usage["tokens_total"])
+    document = getattr(_usage_scope, "document", None)
+    if document is not None:
+        for counter, value in usage.items():
+            document[counter] = document.get(counter, 0) + value
+        document["calls"] = document.get("calls", 0) + 1
+    return usage
+
+
+class document_usage:
+    """with document_usage() as usage: ... -> the tokens of LLM calls made in this thread."""
+
+    def __enter__(self) -> dict:
+        self.previous = getattr(_usage_scope, "document", None)
+        _usage_scope.document = {}
+        return _usage_scope.document
+
+    def __exit__(self, *exc) -> None:
+        _usage_scope.document = self.previous
+
+
+class _TrackedModels:
+    def __init__(self, models) -> None:
+        self._models = models
+
+    def generate_content(self, *args, **kwargs):
+        response = self._models.generate_content(*args, **kwargs)
+        record_usage(response)
+        return response
+
+    def __getattr__(self, name):
+        return getattr(self._models, name)
+
+
+class TrackedClient:
+    """A genai.Client whose generate_content calls record their token usage."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+        self.models = _TrackedModels(client.models)
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+def structured_config(schema, thinking_budget: Optional[int] = None) -> types.GenerateContentConfig:
+    """Config for a call that must return `schema` as JSON.
+
+    GEMINI_THINKING_BUDGET (tokens) caps the model's hidden reasoning for extraction calls.
+    Unset, the model decides; on long documents its thinking can exceed its actual output,
+    so a cap is a large saving if evaluation shows quality holds.
+    """
+    budget = thinking_budget if thinking_budget is not None else os.environ.get("GEMINI_THINKING_BUDGET")
+    thinking = types.ThinkingConfig(thinking_budget=int(budget)) if budget not in (None, "") else None
+    return types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema,
+                                       thinking_config=thinking)
 
 
 def get_client():
@@ -31,7 +112,7 @@ def get_client():
         location = gemini_location()
         if not project:
             raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set in backend/.env")
-        _client = genai.Client(vertexai=True, project=project, location=location)
+        _client = TrackedClient(genai.Client(vertexai=True, project=project, location=location))
     return _client
 
 
