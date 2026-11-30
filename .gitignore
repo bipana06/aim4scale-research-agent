@@ -52,3 +52,5 @@ evals/
 credentials/
 gen-lang-client-*.json
 *service-account*.json
+
+.claude/
