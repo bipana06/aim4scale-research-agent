@@ -24,6 +24,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import extractions_dir, merged_dir, show
@@ -88,7 +89,7 @@ def group_entries(entries: list[dict]) -> list[list[dict]]:
 # ─── Combining a group into one organization ─────────────────────────────────────────────
 
 
-def _most_common(values: list) -> str | None:
+def _most_common(values: list) -> Optional[str]:
     """The most frequent non-empty value; ties go to the one seen first."""
     values = [v for v in values if v]
     return Counter(values).most_common(1)[0][0] if values else None

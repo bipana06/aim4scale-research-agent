@@ -22,7 +22,7 @@ import argparse
 import csv
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import httpx
 import pymupdf
@@ -63,41 +63,41 @@ class ProjectEvidence(BaseModel):
     field: ProjectField = Field(description="The project field this quote supports")
     claim: str
     source_url: str = ""
-    page: int | None = None
+    page: Optional[int] = None
     supporting_text: str
 
 
 class ProjectExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    project_name: str | None = None
-    project_id: str | None = Field(
+    project_name: Optional[str] = None
+    project_id: Optional[str] = Field(
         None,
         description='Donor project ID with the donor, as written, e.g. "World Bank P180535", '
                     '"ADB 57307-001", "IFAD 2000005039". Null if the text gives none.',
     )
-    category: str | None = Field(
+    category: Optional[str] = Field(
         None, description='Short theme, e.g. "Livestock value chains; animal health"')
     funders: list[str] = Field(default_factory=list)
     implementers: list[str] = Field(
         default_factory=list, description="Executing and implementing agencies")
-    status: ProjectStatus | None = Field(
+    status: Optional[ProjectStatus] = Field(
         None, description="Only as the text states it: pipeline, approved, implementing, completed or cancelled")
-    status_as_of: str | None = Field(
+    status_as_of: Optional[str] = Field(
         None, description=f"Date the stated status refers to (usually the document's date). {DATE_HINT}")
-    approval_date: str | None = Field(None, description=DATE_HINT)
-    start_date: str | None = Field(None, description=DATE_HINT)
-    end_date: str | None = Field(None, description=f"Closing or end date. {DATE_HINT}")
-    financing_amount: float | None = Field(
+    approval_date: Optional[str] = Field(None, description=DATE_HINT)
+    start_date: Optional[str] = Field(None, description=DATE_HINT)
+    end_date: Optional[str] = Field(None, description=f"Closing or end date. {DATE_HINT}")
+    financing_amount: Optional[float] = Field(
         None, description="Total project financing as a plain number, e.g. 20000000 for US$20 million")
-    currency: str | None = Field(None, description='Currency as stated, e.g. "USD"')
-    financing_note: str | None = Field(
+    currency: Optional[str] = Field(None, description='Currency as stated, e.g. "USD"')
+    financing_note: Optional[str] = Field(
         None, description='What the amount covers, e.g. "GAFSP grant" or "IDA credit 15M + government 2M"')
     locations: list[str] = Field(default_factory=list, description="Provinces, districts or regions in the country")
     components: list[str] = Field(default_factory=list, description="Main components or activities")
     digital_elements: list[str] = Field(
         default_factory=list, description="Digital systems, platforms, apps or data tools the project builds or uses")
-    relevance: Literal["direct", "indirect"] | None = Field(
+    relevance: Optional[Literal["direct", "indirect"]] = Field(
         None,
         description="direct: a livestock project, or livestock is a main component. "
                     "indirect: a broader project where livestock is a minor part.",
@@ -118,7 +118,7 @@ class DocumentProjects(BaseModel):
 
 
 def _extract_chunk(client: genai.Client, model: str, country: str, sector: str, source_url: str,
-                   title: str | None, snippet: str, text: str) -> DocumentProjects:
+                   title: Optional[str], snippet: str, text: str) -> DocumentProjects:
     """Ask Gemini for every sector project in one chunk of text."""
     s = sector.lower()
     prompt = f"""Extract every {s} project or program in {country} described in the source text below.
@@ -222,7 +222,7 @@ def _merge_chunks(extractions: list[DocumentProjects]) -> list[ProjectExtraction
 
 
 def extract_projects(client: genai.Client, model: str, source_url: str, country: str,
-                     sector: str = "Livestock", snippet: str = "", local_file: Path | None = None) -> dict:
+                     sector: str = "Livestock", snippet: str = "", local_file: Optional[Path] = None) -> dict:
     """Read a source and extract every sector project in it, with checked evidence.
 
     Returns:

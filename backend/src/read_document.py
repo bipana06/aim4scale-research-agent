@@ -21,7 +21,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional, Union
 
 import httpx
 import pymupdf
@@ -62,9 +62,9 @@ class ContactDetails(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    email: str | None = Field(None, description="One general organizational email, e.g. info@...; never a named person's")
-    phone: str | None = Field(None, description="One general organizational phone number")
-    website: str | None = Field(None, description="Plain URL of the organization's website")
+    email: Optional[str] = Field(None, description="One general organizational email, e.g. info@...; never a named person's")
+    phone: Optional[str] = Field(None, description="One general organizational phone number")
+    website: Optional[str] = Field(None, description="Plain URL of the organization's website")
 
 
 class ContactPerson(BaseModel):
@@ -73,9 +73,9 @@ class ContactPerson(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    title: str | None = Field(None, description="Job title or role, e.g. Project Manager")
-    email: str | None = None
-    phone: str | None = None
+    title: Optional[str] = Field(None, description="Job title or role, e.g. Project Manager")
+    email: Optional[str] = None
+    phone: Optional[str] = None
 
 
 class Evidence(BaseModel):
@@ -83,15 +83,15 @@ class Evidence(BaseModel):
 
     claim: str
     source_url: str = ""
-    page: int | None = None
+    page: Optional[int] = None
     supporting_text: str
 
 
 class OrganizationExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    organization_name: str | None = None
-    organization_type: OrganizationType | None = Field(
+    organization_name: Optional[str] = None
+    organization_type: Optional[OrganizationType] = Field(
         None,
         description=(
             "Government: ministries, departments, agencies. Development bank: World Bank, ADB and "
@@ -101,9 +101,9 @@ class OrganizationExtraction(BaseModel):
             "Association or cooperative: producer, industry and farmer organizations."
         ),
     )
-    country_coverage: str | None = None
-    focus_area: str | None = None
-    relevance: Literal["direct", "indirect"] | None = Field(
+    country_coverage: Optional[str] = None
+    focus_area: Optional[str] = None
+    relevance: Optional[Literal["direct", "indirect"]] = Field(
         None,
         description=(
             "direct: the source shows it doing sector work itself (funding, implementing, "
@@ -127,7 +127,7 @@ class DocumentExtraction(BaseModel):
     organizations: list[OrganizationExtraction] = Field(default_factory=list)
 
 
-def read_pdf(data: bytes) -> tuple[str | None, list[dict[str, int | str | None]]]:
+def read_pdf(data: bytes) -> tuple[Optional[str], list[dict[str, Union[int, str, None]]]]:
     """Return a PDF's title and extracted text, preserving 1-based page numbers."""
     with pymupdf.open(stream=data, filetype="pdf") as pdf:
         title = (pdf.metadata or {}).get("title") or None
@@ -138,7 +138,7 @@ def read_pdf(data: bytes) -> tuple[str | None, list[dict[str, int | str | None]]
     return title, pages
 
 
-def read_webpage(html: str) -> tuple[str | None, list[dict[str, int | str | None]]]:
+def read_webpage(html: str) -> tuple[Optional[str], list[dict[str, Union[int, str, None]]]]:
     """Return a webpage's title and readable text as one page."""
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(strip=True) if soup.title else None
@@ -150,7 +150,7 @@ def read_webpage(html: str) -> tuple[str | None, list[dict[str, int | str | None
     return title, [{"page": None, "text": text}]
 
 
-def read_document(source: str, local_file: Path | None = None) -> dict:
+def read_document(source: str, local_file: Optional[Path] = None) -> dict:
     """Read a local PDF or a URL that resolves to a PDF or webpage.
 
     local_file: an already-downloaded copy of the URL's PDF; read instead of downloading.
@@ -189,7 +189,7 @@ def read_document(source: str, local_file: Path | None = None) -> dict:
     }
 
 
-def _chunks(pages: list[dict[str, int | str | None]]) -> list[str]:
+def _chunks(pages: list[dict[str, Union[int, str, None]]]) -> list[str]:
     """Group page text into bounded prompts without losing page labels."""
     chunks: list[str] = []
     current: list[str] = []
@@ -226,7 +226,7 @@ def _extract_chunk(
     country: str,
     sector: str,
     source_url: str,
-    title: str | None,
+    title: Optional[str],
     snippet: str,
     text: str,
 ) -> DocumentExtraction:
@@ -306,7 +306,7 @@ def _normalize(text: str) -> str:
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
 
 
-def _plain_url(value: str | None) -> str | None:
+def _plain_url(value: Optional[str]) -> Optional[str]:
     """Turn a Markdown link such as "[www.nis.gov.kh](https://www.nis.gov.kh)" into its URL.
 
     Some pages contain Markdown as literal text, which the model then copies.
@@ -369,7 +369,7 @@ def _merge_extractions(extractions: list[DocumentExtraction]) -> list[Organizati
 
 def _check_evidence(
     organization: OrganizationExtraction,
-    pages: list[dict[str, int | str | None]],
+    pages: list[dict[str, Union[int, str, None]]],
     source_url: str,
 ) -> int:
     """Set each evidence URL, confirm its quote is in the document, and fix a wrong page.
@@ -405,7 +405,7 @@ def extract_document(
     country: str,
     sector: str = "Livestock",
     snippet: str = "",
-    local_file: Path | None = None,
+    local_file: Optional[Path] = None,
 ) -> dict:
     """Read a source and extract every sector organization in it, with checked evidence.
 
@@ -438,7 +438,7 @@ def extract_document(
     }
 
 
-def read_csv_sources(path: Path, limit: int | None) -> list[dict[str, str]]:
+def read_csv_sources(path: Path, limit: Optional[int]) -> list[dict[str, str]]:
     """Load source URLs and their context from a source list.
 
     A triaged list (with a "read" column) is already sorted best first; rows marked

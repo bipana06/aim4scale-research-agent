@@ -21,7 +21,7 @@ import argparse
 import csv
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import httpx
 import pymupdf
@@ -70,33 +70,33 @@ class ToolEvidence(BaseModel):
     field: ToolField = Field(description="The tool field this quote supports")
     claim: str
     source_url: str = ""
-    page: int | None = None
+    page: Optional[int] = None
     supporting_text: str
 
 
 class ToolExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(None, description='Name with acronym if given, e.g. "Livestock Information System (LIS)"')
-    tool_type: ToolType | None = None
-    description: str | None = Field(None, description="What it does, in one or two sentences")
+    name: Optional[str] = Field(None, description='Name with acronym if given, e.g. "Livestock Information System (LIS)"')
+    tool_type: Optional[ToolType] = None
+    description: Optional[str] = Field(None, description="What it does, in one or two sentences")
     users: list[str] = Field(
         default_factory=list,
         description='Who uses it, e.g. "smallholder farmers", "village animal health workers", "GDAHP staff"')
-    operator: str | None = Field(None, description="Organization that runs or owns it")
+    operator: Optional[str] = Field(None, description="Organization that runs or owns it")
     funders: list[str] = Field(default_factory=list, description="Funders and partners that support it")
     linked_projects: list[str] = Field(
         default_factory=list, description="Projects that build, fund or use it, with donor ID if given")
-    status: ToolStatus | None = Field(
+    status: Optional[ToolStatus] = Field(
         None, description="Only as the text states it: planned, pilot, operational or discontinued")
-    status_as_of: str | None = Field(
+    status_as_of: Optional[str] = Field(
         None, description=f"Date the stated status refers to (usually the document's date). {DATE_HINT}")
-    launch_date: str | None = Field(None, description=f"When it was launched or started. {DATE_HINT}")
-    scale: str | None = Field(
+    launch_date: Optional[str] = Field(None, description=f"When it was launched or started. {DATE_HINT}")
+    scale: Optional[str] = Field(
         None, description='Reach as stated, e.g. "1,200 farmers in 3 provinces"; never estimate')
     locations: list[str] = Field(default_factory=list, description="Provinces, districts or regions in the country")
-    website: str | None = Field(None, description="Website or app-store link, only if the text gives one")
-    relevance: Literal["direct", "indirect"] | None = Field(
+    website: Optional[str] = Field(None, description="Website or app-store link, only if the text gives one")
+    relevance: Optional[Literal["direct", "indirect"]] = Field(
         None,
         description="direct: built for livestock, or livestock is a main use. "
                     "indirect: a general agriculture or rural tool where livestock is a minor part.",
@@ -117,7 +117,7 @@ class DocumentTools(BaseModel):
 
 
 def _extract_chunk(client: genai.Client, model: str, country: str, sector: str, source_url: str,
-                   title: str | None, snippet: str, text: str) -> DocumentTools:
+                   title: Optional[str], snippet: str, text: str) -> DocumentTools:
     """Ask Gemini for every digital tool used in the sector in one chunk of text."""
     s = sector.lower()
     prompt = f"""Extract every digital tool or system used for {s} in {country} described in the
@@ -223,7 +223,7 @@ def _merge_chunks(extractions: list[DocumentTools]) -> list[ToolExtraction]:
 
 
 def extract_digital(client: genai.Client, model: str, source_url: str, country: str,
-                    sector: str = "Livestock", snippet: str = "", local_file: Path | None = None) -> dict:
+                    sector: str = "Livestock", snippet: str = "", local_file: Optional[Path] = None) -> dict:
     """Read a source and extract every digital tool in it, with checked evidence.
 
     Returns:

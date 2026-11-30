@@ -16,6 +16,7 @@ Scripts create folders when they write; these helpers only build paths.
 
 import re
 from pathlib import Path
+from typing import Optional, Union
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PROJECT_DIR = BACKEND_DIR.parent  # holds credentials/
@@ -61,7 +62,7 @@ def merged_dir(country: str) -> Path:
     return country_dir(country) / "merged"
 
 
-def show(path: str | Path) -> str:
+def show(path: Union[str, Path]) -> str:
     """Path for messages: relative to the project folder when inside it, e.g.
     "backend/data/countries/Cambodia/extractions/organizations_extractions.json"."""
     path = Path(path).resolve()
@@ -71,7 +72,7 @@ def show(path: str | Path) -> str:
         return str(path)
 
 
-def relative_to_country(country: str, path: str | Path) -> str:
+def relative_to_country(country: str, path: Union[str, Path]) -> str:
     """Path to store in a source list: relative to the country folder when inside it
     ("downloads/abc.pdf"), so the list works on any computer."""
     path = Path(path).resolve()
@@ -81,7 +82,7 @@ def relative_to_country(country: str, path: str | Path) -> str:
         return str(path)
 
 
-def resolve_local_path(country: str, local_path: str) -> Path | None:
+def resolve_local_path(country: str, local_path: str) -> Optional[Path]:
     """The downloaded file a source list points to, or None if it isn't on this computer.
 
     Handles relative paths ("downloads/abc.pdf") and, for older lists, full paths from

@@ -24,6 +24,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import extractions_dir, merged_dir, show
@@ -43,7 +44,7 @@ ID_PATTERNS = [
 ]
 
 
-def id_keys(project_id: str | None) -> set[str]:
+def id_keys(project_id: Optional[str]) -> set[str]:
     """Matching keys for a donor ID, ignoring how it's written around the number."""
     if not project_id:
         return set()
@@ -90,7 +91,7 @@ def group_projects(entries: list[dict]) -> list[list[dict]]:
 # ─── Combining a group into one project ──────────────────────────────────────────────────
 
 
-def _financing(entry: dict) -> str | None:
+def _financing(entry: dict) -> Optional[str]:
     amount = entry.get("financing_amount")
     if amount is None:
         return None
