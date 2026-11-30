@@ -186,9 +186,10 @@ class JobManager:
             if reporter.cancelled():
                 reporter.finish_steps("cancelled")
                 reporter.flush(force=True)
-                _set_job(job_id, status="cancelled", summary=summary, finished_at=now())
-                sessions.update_session(session_id, status="ready")
+                # Message and session first: a client that sees the final status can read them.
                 sessions.add_message(session_id, "system", "Research stopped. Documents already read are kept.", job_id)
+                sessions.update_session(session_id, status="ready")
+                _set_job(job_id, status="cancelled", summary=summary, finished_at=now())
                 return
 
             # Still in the "Updating research tables" step: bring the editable tables up to date.
@@ -208,17 +209,17 @@ class JobManager:
             summary["workbook"] = str(output)
             reporter.finish_steps("completed")
             reporter.flush(force=True)
-            _set_job(job_id, status="completed", summary=summary, finished_at=now())
-            sessions.update_session(session_id, status="ready")
             sessions.add_message(session_id, "system", _describe(summary), job_id)
+            sessions.update_session(session_id, status="ready")
+            _set_job(job_id, status="completed", summary=summary, finished_at=now())
         except Exception as error:  # record it; the UI shows the error
             reporter.failure("job", f"{type(error).__name__}: {error}")
             reporter.finish_steps("failed")
             reporter.flush(force=True)
+            sessions.add_message(session_id, "system", f"Research failed: {type(error).__name__}: {error}", job_id)
+            sessions.update_session(session_id, status="failed")
             _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}\n{traceback.format_exc(limit=5)}",
                      finished_at=now())
-            sessions.update_session(session_id, status="failed")
-            sessions.add_message(session_id, "system", f"Research failed: {type(error).__name__}: {error}", job_id)
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
