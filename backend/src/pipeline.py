@@ -78,6 +78,7 @@ class ResearchParams:
     sector: str = "Livestock"
     categories: list[str] = field(default_factory=lambda: ["Organizations"])
     target_entries: int = 10        # per category: stop reading once this many are found
+    targets: dict = field(default_factory=dict)  # per-category override, e.g. {"Projects": 25}
     max_sources: int = 25           # per category and run: cost ceiling on documents read
     download_pdfs: bool = False     # keep local copies of the PDFs that will be read
     seed_orgs: list[str] = field(default_factory=list)
@@ -227,7 +228,7 @@ def run_research(params: ResearchParams, workspace: Workspace,
             reporter.log(f"{category}: no source list; skipping")
             continue
         count = entity_counter(category)
-        target = params.target_entries
+        target = params.targets.get(category, params.target_entries)
         try:
             results = read_document.run_extraction(
                 EXTRACTORS[category], workspace, sector=params.sector,

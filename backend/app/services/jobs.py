@@ -19,7 +19,7 @@ import pipeline
 from app.db import connect, dumps, new_id, now, to_dict
 from app.services import records, sessions
 from app.services.export import export_session
-from common.progress import Reporter
+from common.progress import Reporter, capture_prints
 
 LOG_LINES = 300
 FLUSH_SECONDS = 1.0
@@ -182,7 +182,8 @@ class JobManager:
         _set_job(job_id, status="running", started_at=now())
         session = sessions.get_session(session_id)
         try:
-            summary = pipeline.run_research(params, sessions.workspace(session), reporter)
+            with capture_prints(reporter):  # discovery and downloads print their progress
+                summary = pipeline.run_research(params, sessions.workspace(session), reporter)
             if reporter.cancelled():
                 reporter.finish_steps("cancelled")
                 reporter.flush(force=True)

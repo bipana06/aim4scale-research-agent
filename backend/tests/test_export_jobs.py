@@ -131,3 +131,31 @@ def test_jobs_interrupted_by_a_restart_are_marked_failed(session):
                      " VALUES ('j1', ?, 'Research', 'running', '{}', ?, ?)", (session["id"], dumps([]), now()))
     assert jobs.recover_interrupted() == 1
     assert "Interrupted" in jobs.get_job("j1")["error"]
+
+
+def test_prints_from_a_job_thread_go_to_that_jobs_log():
+    """Two jobs printing at once: each line lands in its own job's log, none in the other."""
+    from common.progress import QuietReporter, capture_prints
+
+    class Collect(QuietReporter):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def log(self, message):
+            self.lines.append(message)
+
+    collectors = [Collect(), Collect()]
+
+    def job(i):
+        with capture_prints(collectors[i]):
+            for n in range(50):
+                print(f"job{i} line {n}")
+
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for i, c in enumerate(collectors):
+        assert c.lines == [f"job{i} line {n}" for n in range(50)]

@@ -78,20 +78,55 @@ default 25, caps the documents read per category). `--session NAME` keeps the re
 reuses the existing source lists. With `--download-pdfs`, only PDFs triage picked to read are
 downloaded. Rerunning in the same workspace only searches, scores and reads what is new.
 
-## App backend (in progress)
+## Local app: API
 
-`backend/app/` holds the local app's backend (the API arrives in stage 3):
+Start it from `backend/` (first time: `pip install -r backend/requirements.txt`):
 
-- `app/db.py`: SQLite at `backend/data/app.db` (`APP_DB_PATH` to change): sessions, chat
-  messages, jobs and the editable table rows with an edit history.
-- `services/records.py`: table rows. A re-run updates each row's extracted data and adds
-  evidence (never removes it); the user's edits are kept per column and always win, deleted
-  rows stay deleted, and columns derived from evidence (sources, quote counts) are read-only.
-- `services/jobs.py`: background research jobs (thread pool) with steps, counters, failures,
-  downloaded files and log lines stored on the job row for polling; one job per session,
-  cancellable, and jobs interrupted by a restart are marked failed.
-- `services/export.py`: exports the edited tables (with a Manual changes column, plus Summary
-  and Sources sheets) through `export_sheets.build_workbook`.
+```
+../venv/bin/uvicorn app.main:app --port 8000
+```
+
+Interactive docs with every request and response schema: http://localhost:8000/docs. Data goes
+to `backend/data/app.db` (set `APP_DB_PATH` to use another file). Don't use `--reload` while
+research runs: a restart stops the job (it is then marked failed and can be started again
+without re-reading documents). At startup, downloaded files older than the retention period
+are deleted.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/options` | Countries (researched before), sectors, categories, modes, form defaults |
+| POST | `/api/sessions` | Create a session and start its research job (`start: false` to only create it) |
+| GET | `/api/sessions` | Research history, newest first, with row counts and last job status |
+| GET | `/api/sessions/{id}` | Session, its latest job and row counts per category |
+| GET / POST | `/api/sessions/{id}/messages` | Chat history / send an instruction (starts follow-up research unless `start_research: false`) |
+| POST | `/api/sessions/{id}/jobs` | Follow-up research: `additional_entries`, `categories`, `instructions`, `extra_queries`, `seed_orgs` |
+| GET | `/api/sessions/{id}/jobs` | All jobs of a session |
+| GET | `/api/jobs/{job_id}` | Status, steps, counters, failures, files and log; poll every 2 s while running |
+| POST | `/api/jobs/{job_id}/cancel` | Stop after the documents being read; results so far are kept |
+| GET / POST | `/api/sessions/{id}/records/{category}` | A results table / add a row by hand (with optional evidence) |
+| PATCH | `/api/records/{record_id}` | Edit cells: `{"values": {"Column": "new value"}}` |
+| POST | `/api/records/{record_id}/revert` | Undo one cell's edit: `{"column": "..."}` |
+| POST | `/api/records/{record_id}/evidence` | Attach evidence (each item needs a `source_url`) |
+| DELETE | `/api/records/{record_id}` | Delete a row (soft; `POST .../restore` brings it back) |
+| GET | `/api/records/{record_id}/history` | Every manual change to the row |
+| GET | `/api/sessions/{id}/export` | Build and download the workbook from the current tables |
+| GET | `/api/sessions/{id}/documents` | Every source: triage decision, read/failed/not read, downloaded file and expiry |
+| POST | `/api/maintenance/cleanup` | Delete expired downloads (`days`, `dry_run`); results are never deleted |
+
+How results are kept honest:
+- A row's extracted data and evidence change only when research runs; evidence is only ever added.
+- Your edits are stored per column, always win over re-runs, and the row shows the extracted
+  value each edit replaced (`edited`). Sources and quote counts can't be edited; attach evidence.
+- Deleted rows stay deleted after re-runs; every change is in the row's history.
+- The workbook exports the edited tables with a Manual changes column, plus Summary and Sources.
+
+Follow-up research reuses the session: only new sources are triaged and read, entities already
+found are matched rather than duplicated, and the target becomes "found so far + N more". For
+now a chat message is used as the triage focus and as one web search; turning messages into
+targeted searches, verification and edits with Gemini comes in the chat stage.
+
+Code: `app/routes.py` (endpoints), `app/schemas.py` (request/response models),
+`app/services/` (sessions, research, jobs, records, export, documents), `app/db.py` (SQLite).
 
 ## Run steps
 

@@ -66,3 +66,62 @@ class QuietReporter(Reporter):
 
     def _print(self, message: str) -> None:
         pass
+
+
+# ─── Sending print() output from a job's thread to its reporter ──────────────────────────
+#
+# Some steps (discovery, PDF downloads) report with print(). While a job runs, those lines
+# should land in the job's log, but sys.stdout is shared by every thread, so a plain
+# redirect would mix two jobs' output. Instead sys.stdout is replaced once by a proxy that
+# sends each thread's writes to the reporter that thread registered, and everything else to
+# the real stdout.
+
+_routes = threading.local()
+
+
+class _StdoutRouter:
+    def __init__(self, original) -> None:
+        self.original = original
+
+    def _reporter(self) -> Optional[Reporter]:
+        return getattr(_routes, "reporter", None)
+
+    def write(self, text: str) -> int:
+        reporter = self._reporter()
+        if reporter is None:
+            return self.original.write(text)
+        buffer = getattr(_routes, "buffer", "") + text
+        *lines, _routes.buffer = buffer.split("\n")
+        for line in lines:
+            if line.strip():
+                reporter.log(line)
+        return len(text)
+
+    def flush(self) -> None:
+        self.original.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+
+_install_lock = threading.Lock()
+
+
+class capture_prints:
+    """with capture_prints(reporter): ...  -> print() in this thread goes to reporter.log."""
+
+    def __init__(self, reporter: Reporter) -> None:
+        self.reporter = reporter
+
+    def __enter__(self) -> Reporter:
+        with _install_lock:
+            if not isinstance(sys.stdout, _StdoutRouter):
+                sys.stdout = _StdoutRouter(sys.stdout)
+        _routes.reporter, _routes.buffer = self.reporter, ""
+        return self.reporter
+
+    def __exit__(self, *exc) -> None:
+        leftover = getattr(_routes, "buffer", "")
+        if leftover.strip():
+            self.reporter.log(leftover)
+        _routes.reporter, _routes.buffer = None, ""
