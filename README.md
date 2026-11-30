@@ -75,6 +75,47 @@ to a model your Vertex project can use. Optional settings:
   organizations, so only set it if the evaluation (below) shows quality holds.
 - `DOCUMENT_RETENTION_DAYS` (default 15): how long downloaded PDFs are kept.
 
+## Run the app
+
+Needs Python 3.9+ (setup above) and Node.js 18+ (https://nodejs.org) for the web interface.
+
+**First time**, build the web interface:
+
+```
+cd frontend
+npm install
+npm run build
+```
+
+**Every time**, start the backend; it also serves the built interface:
+
+```
+cd backend
+../venv/bin/uvicorn app.main:app --port 8000      # Windows: ..\venv\Scripts\uvicorn app.main:app --port 8000
+```
+
+Open http://localhost:8000. (API docs: http://localhost:8000/docs.) Rebuild with `npm run build`
+after pulling frontend changes.
+
+**Working on the interface**: run the backend as above and, in a second terminal,
+`cd frontend && npm run dev`, then open http://localhost:5173. Changes reload instantly; `/api`
+calls are forwarded to the backend on port 8000 (`API_TARGET=http://localhost:8001 npm run dev`
+for another port).
+
+What the interface does:
+- **New research**: country (pick a researched one or type a new one), sector, categories,
+  target entries, search breadth, known organizations, instructions; advanced: document cap
+  and keeping PDF copies.
+- **Workspace**: live progress (steps, sources found and read, failures, PDFs, tokens), the
+  research chat (follow-up research such as "find more government organizations"), and
+  tabs for Organizations, Projects, Digital Systems and Sources.
+- **Editable tables**: click a cell to edit; edited cells are yellow with the extracted value on
+  hover and a revert button; rows you add are blue; grey columns come from evidence and can't
+  be edited. Each row's quotes (with page, link, and "not found" / "may not be about this
+  entry" flags) open under it, and you can attach evidence. Deleted rows can be restored.
+- **Export to Excel** downloads the current, edited tables.
+- **History** on the left reopens any earlier session.
+
 ## Run everything at once
 
 ```

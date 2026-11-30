@@ -1,0 +1,165 @@
+// Typed client for the FastAPI backend (see backend/app/schemas.py and /docs).
+
+export type Category = "Organizations" | "Projects" | "Digital";
+export const CATEGORY_LABELS: Record<Category, string> = {
+  Organizations: "Organizations",
+  Projects: "Projects",
+  Digital: "Digital Systems",
+};
+
+export interface Options {
+  countries: string[];
+  sectors: string[];
+  categories: Category[];
+  modes: string[];
+  defaults: Record<string, unknown>;
+}
+
+export interface Session {
+  id: string;
+  title: string;
+  country: string;
+  sector: string;
+  categories: Category[];
+  params: Record<string, unknown>;
+  status: "new" | "running" | "ready" | "failed";
+  created_at: string;
+  updated_at: string;
+  record_count?: number | null;
+  last_job_status?: string | null;
+}
+
+export interface Step {
+  key: string;
+  label: string;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface Job {
+  id: string;
+  session_id: string;
+  name: string;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled";
+  steps: Step[];
+  current_step?: string | null;
+  counters: Record<string, number>;
+  failures: { step?: string; item: string; error: string }[];
+  files: string[];
+  log: string[];
+  summary?: Record<string, unknown> | null;
+  error?: string | null;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface Message {
+  id: number;
+  role: "user" | "assistant" | "system";
+  content: string;
+  job_id?: string | null;
+  created_at: string;
+}
+
+export interface Evidence {
+  field?: string;
+  claim?: string;
+  source_url?: string;
+  page?: number | null;
+  supporting_text?: string;
+  found?: boolean;
+  mentions_entity?: boolean | null;
+  added_by?: string;
+}
+
+export interface Row {
+  id: string;
+  category: Category;
+  origin: "extracted" | "manual";
+  values: Record<string, unknown>;
+  edited: Record<string, unknown>;
+  evidence: Evidence[];
+  deleted: boolean;
+  updated_at: string;
+}
+
+export interface Table {
+  category: Category;
+  columns: string[];
+  read_only: string[];
+  rows: Row[];
+}
+
+export interface DocumentInfo {
+  url: string;
+  title?: string | null;
+  categories: string[];
+  kind?: string | null;
+  status: string;
+  error?: string | null;
+  to_read: boolean;
+  triage_score?: string | null;
+  triage_reason?: string | null;
+  file?: string | null;
+  size_bytes?: number | null;
+  expires_at?: string | null;
+}
+
+export interface NewResearch {
+  country: string;
+  sector: string;
+  categories: Category[];
+  target_entries: number;
+  max_sources: number;
+  download_pdfs: boolean;
+  seed_orgs: string[];
+  instructions: string;
+  mode: string;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method,
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const data = await response.json();
+      detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(detail || `HTTP ${response.status}`);
+  }
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  options: () => request<Options>("GET", "/options"),
+  sessions: () => request<Session[]>("GET", "/sessions"),
+  session: (id: string) =>
+    request<{ session: Session; latest_job: Job | null; counts: Record<Category, number> }>("GET", `/sessions/${id}`),
+  createSession: (body: NewResearch) =>
+    request<{ session: Session; job: Job | null }>("POST", "/sessions", body),
+  messages: (id: string) => request<Message[]>("GET", `/sessions/${id}/messages`),
+  sendMessage: (id: string, body: { content: string; start_research: boolean; additional_entries: number; categories?: Category[] }) =>
+    request<{ session: Session; job: Job | null; message: Message | null }>("POST", `/sessions/${id}/messages`, body),
+  job: (id: string) => request<Job>("GET", `/jobs/${id}`),
+  cancelJob: (id: string) => request<Job>("POST", `/jobs/${id}/cancel`),
+  table: (id: string, category: Category, includeDeleted = false) =>
+    request<Table>("GET", `/sessions/${id}/records/${category}?include_deleted=${includeDeleted}`),
+  editRow: (recordId: string, values: Record<string, unknown>) => request<Row>("PATCH", `/records/${recordId}`, { values }),
+  revertCell: (recordId: string, column: string) => request<Row>("POST", `/records/${recordId}/revert`, { column }),
+  addRow: (id: string, category: Category, values: Record<string, unknown>, evidence: Evidence[]) =>
+    request<Row>("POST", `/sessions/${id}/records/${category}`, { values, evidence }),
+  addEvidence: (recordId: string, items: Evidence[]) => request<Row>("POST", `/records/${recordId}/evidence`, { items }),
+  deleteRow: (recordId: string) => request<Row>("DELETE", `/records/${recordId}`),
+  restoreRow: (recordId: string) => request<Row>("POST", `/records/${recordId}/restore`),
+  documents: (id: string) => request<DocumentInfo[]>("GET", `/sessions/${id}/documents`),
+  exportUrl: (id: string) => `/api/sessions/${id}/export`,
+};

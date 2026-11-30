@@ -10,8 +10,12 @@ without re-reading documents.)
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.db import init_db
 from app.routes import router
@@ -47,5 +51,20 @@ api = FastAPI(
 api.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                    allow_methods=["*"], allow_headers=["*"])
 api.include_router(router)
+
+# The built web app (cd frontend && npm run build), served at / so one command runs everything.
+# During frontend development use the Vite dev server on :5173 instead.
+FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if (FRONTEND / "index.html").is_file():
+    api.mount("/assets", StaticFiles(directory=FRONTEND / "assets"), name="assets")
+
+    @api.get("/{path:path}", include_in_schema=False)
+    def web_app(path: str) -> FileResponse:
+        if path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        file = (FRONTEND / path).resolve()
+        inside = file.is_file() and FRONTEND.resolve() in file.parents
+        # Any other path is a page of the app (e.g. /sessions/abc): the app routes it.
+        return FileResponse(file if inside else FRONTEND / "index.html")
 
 app = api  # uvicorn app.main:app
