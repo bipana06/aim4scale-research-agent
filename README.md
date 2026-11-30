@@ -78,6 +78,21 @@ default 25, caps the documents read per category). `--session NAME` keeps the re
 reuses the existing source lists. With `--download-pdfs`, only PDFs triage picked to read are
 downloaded. Rerunning in the same workspace only searches, scores and reads what is new.
 
+## App backend (in progress)
+
+`backend/app/` holds the local app's backend (the API arrives in stage 3):
+
+- `app/db.py`: SQLite at `backend/data/app.db` (`APP_DB_PATH` to change): sessions, chat
+  messages, jobs and the editable table rows with an edit history.
+- `services/records.py`: table rows. A re-run updates each row's extracted data and adds
+  evidence (never removes it); the user's edits are kept per column and always win, deleted
+  rows stay deleted, and columns derived from evidence (sources, quote counts) are read-only.
+- `services/jobs.py`: background research jobs (thread pool) with steps, counters, failures,
+  downloaded files and log lines stored on the job row for polling; one job per session,
+  cancellable, and jobs interrupted by a restart are marked failed.
+- `services/export.py`: exports the edited tables (with a Manual changes column, plus Summary
+  and Sources sheets) through `export_sheets.build_workbook`.
+
 ## Run steps
 
 Run from `backend/`. Paths don't depend on the current folder, so other folders work too.

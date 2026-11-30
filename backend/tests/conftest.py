@@ -84,3 +84,12 @@ def make_pdf(path: Path, pages: list[str]) -> Path:
     doc.save(path)
     doc.close()
     return path
+
+
+@pytest.fixture
+def app_db(tmp_path, monkeypatch, data_dir):
+    """A fresh SQLite database (and data folder) for app tests."""
+    monkeypatch.setenv("APP_DB_PATH", str(tmp_path / "app.db"))
+    from app.db import init_db
+    init_db()
+    return tmp_path / "app.db"

@@ -41,7 +41,8 @@ SHEETS = [
     ("Digital", "digital.json", merge_digital.table_rows, merge_digital.COLUMNS, "name"),
 ]
 
-WIDE = {"What they do (focus area)", "Activities", "What it does", "Digital elements", "Financing",
+SHEET_CATEGORIES = ["Organizations", "Projects", "Digital"]  # sheet name = category name
+WIDE = {"Used in", "Error", "Title", "Manual changes", "What they do (focus area)", "Activities", "What it does", "Digital elements", "Financing",
         "Contact person & details (public)", "Title", "Status", "Users", "Funders", "Implementers",
         "Linked projects", "Funders / partners", "Claim", "Quote", "Issue", "Value", "Scale"}
 LINKS = {"Sources", "Source", "Website"}
@@ -121,11 +122,84 @@ def evidence_rows(sheet: str, records: list[dict], name_field: str) -> list[dict
     ]
 
 
-def build_workbook(records_by_sheet: dict[str, list[dict]], title: str) -> tuple[Workbook, dict]:
+MANUAL = "Manual changes"
+
+
+def _manual_note(row: dict) -> str:
+    """What the user changed in a row, for the Manual changes column."""
+    if row["origin"] == "manual":
+        return "Added by hand"
+    if row["edited"]:
+        return "Edited by hand: " + ", ".join(row["edited"])
+    return ""
+
+
+def summary_rows(records_by_sheet: dict[str, list[dict]], review: list[dict]) -> list[dict]:
+    rows = []
+    for sheet, records in records_by_sheet.items():
+        displayed = [r["_row"] for r in records if "_row" in r]
+        rows.append({
+            "Sheet": sheet,
+            "Rows": len(records),
+            "Added by hand": sum(1 for r in displayed if r["origin"] == "manual"),
+            "Edited by hand": sum(1 for r in displayed if r["origin"] != "manual" and r["edited"]),
+            "Sources cited": len({e.get("source_url") for r in records for e in r.get("evidence", [])} - {None, ""}),
+            "Quotes": sum(len(r.get("evidence", [])) for r in records),
+            "Quotes not found": sum(r.get("unmatched_evidence_count", 0) for r in records),
+            "Needs review": sum(1 for r in review if r["Sheet"] == sheet),
+        })
+    return rows
+
+
+def source_rows(records_by_sheet: dict[str, list[dict]], documents: Optional[list[dict]]) -> list[dict]:
+    """Every document the research read or tried to read, plus any source a row cites,
+    with which rows use it."""
+    used: dict[str, list[str]] = {}
+    quotes: dict[str, int] = {}
+    for sheet, records in records_by_sheet.items():
+        name_field = next(s[4] for s in SHEETS if s[0] == sheet)
+        for record in records:
+            urls = list(record.get("sources", [])) + [e.get("source_url") for e in record.get("evidence", [])]
+            for url in dict.fromkeys(u for u in urls if u):
+                used.setdefault(url, []).append(f"{sheet}: {record.get(name_field) or '?'}")
+            for item in record.get("evidence", []):
+                if item.get("source_url"):
+                    quotes[item["source_url"]] = quotes.get(item["source_url"], 0) + 1
+    rows, seen = [], set()
+    for doc in documents or []:
+        url = doc["source_url"]
+        if url in seen:
+            continue
+        seen.add(url)
+        rows.append({"Source": url, "Title": doc.get("document_title") or "", "Kind": doc.get("document_kind") or "",
+                     "Status": "failed" if doc.get("error") else "read", "Error": doc.get("error", ""),
+                     "Quotes": quotes.get(url, 0), "Used in": "\n".join(used.get(url, []))})
+    for url, names in used.items():
+        if url not in seen:
+            rows.append({"Source": url, "Title": "", "Kind": "", "Status": "cited", "Error": "",
+                         "Quotes": quotes.get(url, 0), "Used in": "\n".join(names)})
+    return rows
+
+
+def documents_in(workspace: Workspace) -> list[dict]:
+    """Every per-document step 2 result in a workspace (read or failed)."""
+    docs = []
+    for category in SHEET_CATEGORIES:
+        path = workspace.extractions_file(category)
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            docs += data if isinstance(data, list) else [data]
+    return docs
+
+
+def build_workbook(records_by_sheet: dict[str, list[dict]], title: str,
+                   documents: Optional[list[dict]] = None) -> tuple[Workbook, dict]:
     """Build the research workbook from merged records, e.g. {"Organizations": [...]}.
 
-    Sheets with no entry in records_by_sheet are left out. The app passes its latest
-    (edited) records here; the command line passes the merged/*.json files.
+    Sheets with no entry in records_by_sheet are left out. The command line passes the
+    merged/*.json files. The app passes its table records, each carrying "_row" (the row as
+    displayed, with the user's edits): those values are exported as shown, with a Manual
+    changes column. documents (step 2 results) fill the Sources sheet.
     Returns the workbook and counts {"rows": {...}, "conflicts", "review", "quotes"}.
     """
     wb = Workbook()
@@ -135,12 +209,20 @@ def build_workbook(records_by_sheet: dict[str, list[dict]], title: str) -> tuple
         if sheet not in records_by_sheet:
             continue
         records = records_by_sheet[sheet]
-        add_table(wb, sheet, columns, table_rows(records))
+        if records and all("_row" in r for r in records):
+            rows = [{**r["_row"]["values"], MANUAL: _manual_note(r["_row"])} for r in records]
+            add_table(wb, sheet, columns + [MANUAL], rows)
+        else:
+            add_table(wb, sheet, columns, table_rows(records))
         conflicts += conflict_rows(sheet, records, name_field)
         review += review_rows(sheet, records, name_field)
         evidence += evidence_rows(sheet, records, name_field)
         counts[sheet] = len(records)
 
+    add_table(wb, "Summary", ["Sheet", "Rows", "Added by hand", "Edited by hand", "Sources cited", "Quotes",
+                              "Quotes not found", "Needs review"], summary_rows(records_by_sheet, review), freeze="B2")
+    add_table(wb, "Sources", ["Source", "Title", "Kind", "Status", "Error", "Quotes", "Used in"],
+              source_rows(records_by_sheet, documents), freeze="B2")
     add_table(wb, "Conflicts", ["Sheet", "Name", "Field", "Value", "Source"], conflicts)
     add_table(wb, "Needs review", ["Sheet", "Name", "Issue", "Sources"], review)
     add_table(wb, "Evidence", ["Sheet", "Name", "Field", "Claim", "Quote", "Page", "Source"], evidence)
@@ -179,7 +261,7 @@ def export_workbook(workspace: Workspace, output: Optional[Path] = None) -> tupl
     if not records:
         raise ValueError("Nothing to export: run the merge step first.")
     output = output or workspace.workbook
-    wb, counts = build_workbook(records, workspace.country)
+    wb, counts = build_workbook(records, workspace.country, documents_in(workspace))
     output.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output)
     return output, counts
@@ -203,7 +285,7 @@ def main() -> None:
     if not records:
         sys.exit("Nothing to export: run the merge scripts (step 3) first.")
 
-    wb, counts = build_workbook(records, folder.name)
+    wb, counts = build_workbook(records, folder.name, documents_in(Workspace.for_country(args.country)))
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
         wb.save(output)

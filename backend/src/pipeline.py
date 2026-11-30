@@ -91,6 +91,7 @@ class ResearchParams:
     skip_discovery: bool = False    # reuse the workspace's source lists as they are
     use_search_cache: bool = True
     refresh_profile: bool = False
+    export: bool = True             # the app exports from its own (edited) tables instead
 
     def __post_init__(self) -> None:
         self.categories = [canonical_category(c) for c in self.categories]
@@ -271,6 +272,10 @@ def run_research(params: ResearchParams, workspace: Workspace,
         reporter.log(f"{category}: {len(records)} rows ({len(left_out)} indirectly related left out)")
 
     # 4. Export.
+    if not params.export:
+        summary["counters"] = dict(reporter.counters)
+        summary["failures"] = list(reporter.failures)
+        return summary
     reporter.step("export", STEPS[7][1])
     try:
         output, counts = export_sheets.export_workbook(workspace)
