@@ -83,7 +83,7 @@ def build_profile(country: str, sector: str, api_key: str) -> dict:
                     evidence.append(url)
 
     if not snippets:
-        sys.exit("No search results found; cannot build a profile.")
+        raise RuntimeError("No search results found; cannot build a profile.")
 
     prompt = (
         f"Country: {country}\nSector: {sector}\n\nSearch results:\n\n"
@@ -100,6 +100,24 @@ def build_profile(country: str, sector: str, api_key: str) -> dict:
         "status": "auto-generated: review and edit before use",
     })
     return data
+
+
+def ensure_profile(country: str, sector: str, refresh: bool = False) -> tuple[Path, dict, bool]:
+    """Step 0 for the pipeline: the saved profile, or a new one when missing (or refresh).
+
+    Profiles are shared by every session of a country, so this costs search and Gemini
+    calls only once per country and sector. Returns (path, profile, built_now).
+    """
+    path = profile_path(country, sector)
+    if path.exists() and not refresh:
+        return path, json.loads(path.read_text(encoding="utf-8")), False
+    api_key = os.environ.get("SERPAPI_API_KEY")
+    if not api_key:
+        raise RuntimeError("SERPAPI_API_KEY is not set in backend/.env")
+    profile = build_profile(country, sector, api_key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path, profile, True
 
 
 def main():
@@ -121,7 +139,10 @@ def main():
         return
 
     print(f"Building profile for {args.country} / {args.sector}")
-    profile = build_profile(args.country, args.sector, api_key)
+    try:
+        profile = build_profile(args.country, args.sector, api_key)
+    except RuntimeError as error:
+        sys.exit(str(error))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:

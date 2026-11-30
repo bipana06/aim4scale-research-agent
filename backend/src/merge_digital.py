@@ -25,9 +25,10 @@ import csv
 import json
 import sys
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.paths import extractions_dir, merged_dir, show
+from common.paths import Workspace, extractions_dir, merged_dir, show
 from merge_organizations import _best_name, _distinct, _most_common, _normalize, group_entries
 from merge_projects import _disagree, _field_values, cell, dates, sources_cell, status_cell  # shared
 
@@ -42,7 +43,10 @@ FROM_SOURCE = "own source"
 
 def load_tools(path: Path) -> list[dict]:
     """Flatten extract_digital.py output into one entry per tool per document."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return tools_from(json.loads(path.read_text(encoding="utf-8")))
+
+
+def tools_from(data) -> list[dict]:
     entries = []
     for document in data if isinstance(data, list) else [data]:
         for tool in document.get("tools", []):
@@ -62,7 +66,10 @@ def _element_evidence(element: str, evidence: list[dict]) -> list[dict]:
 
 def load_project_elements(path: Path) -> list[dict]:
     """Turn each project's digital_elements into tool entries linked to that project."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return project_elements_from(json.loads(path.read_text(encoding="utf-8")))
+
+
+def project_elements_from(data) -> list[dict]:
     entries = []
     for document in data if isinstance(data, list) else [data]:
         for project in document.get("projects", []):
@@ -129,6 +136,38 @@ def merge_group(group: list[dict]) -> dict:
 
 
 # ─── Writing ─────────────────────────────────────────────────────────────────────────────
+
+
+def merge_tools(entries: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    """Tool entries (own sources and project elements) -> (tools, left_out). No files, no Gemini."""
+    # group_entries matches on organization_name; give it the tool name under that key.
+    groups = group_entries([{**e, "organization_name": e["name"]} for e in entries])
+    tools = [merge_group(g) for g in groups]
+    tools.sort(key=lambda t: (t["origin"] != FROM_SOURCE, -len(t["sources"]), t["name"].lower()))
+    if include_indirect:
+        return tools, []
+    return ([t for t in tools if t["relevance"] != "indirect"],
+            [t for t in tools if t["relevance"] == "indirect"])
+
+
+def merge_digital(digital_documents: list[dict], project_documents: Optional[list[dict]] = None,
+                  include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    entries = tools_from(digital_documents) + project_elements_from(project_documents or [])
+    return merge_tools(entries, include_indirect)
+
+
+def run_merge(workspace: Workspace, include_indirect: bool = False,
+              project_elements: bool = True) -> tuple[list[dict], list[dict]]:
+    """Step 3 for a workspace: merge digital tools (plus tools named in its project
+    documents, unless project_elements is False) and save JSON + CSV."""
+    def read(path: Path) -> list[dict]:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    projects = read(workspace.extractions_file("Projects")) if project_elements else []
+    tools, left_out = merge_digital(read(workspace.extractions_file("Digital")), projects, include_indirect)
+    workspace.merged_json("Digital").parent.mkdir(parents=True, exist_ok=True)
+    workspace.merged_json("Digital").write_text(json.dumps(tools, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_csv(tools, workspace.merged_csv("Digital"))
+    return tools, left_out
 
 
 COLUMNS = ["Type", "Name", "What it does", "Users", "Operator", "Funders / partners", "Linked projects",
@@ -206,17 +245,10 @@ def main() -> None:
     if not entries:
         sys.exit("Nothing to merge: run extract_digital.py (or extract_projects.py) first.")
 
-    # group_entries matches on organization_name; give it the tool name under that key.
-    groups = group_entries([{**e, "organization_name": e["name"]} for e in entries])
-    tools = [merge_group(g) for g in groups]
-    tools.sort(key=lambda t: (t["origin"] != FROM_SOURCE, -len(t["sources"]), t["name"].lower()))
-
-    if not args.include_indirect:
-        indirect = [t for t in tools if t["relevance"] == "indirect"]
-        tools = [t for t in tools if t["relevance"] != "indirect"]
-        if indirect:
-            print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
-                  + ", ".join(t["name"] for t in indirect))
+    tools, indirect = merge_tools(entries, args.include_indirect)
+    if indirect:
+        print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
+              + ", ".join(t["name"] for t in indirect))
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(tools, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.paths import extractions_dir, merged_dir, show
+from common.paths import Workspace, extractions_dir, merged_dir, show
 
 
 # ─── Recognizing the same organization under different names ─────────────────────────────
@@ -153,7 +153,11 @@ def merge_group(group: list[dict]) -> dict:
 
 def load_entries(path: Path) -> list[dict]:
     """Flatten read_document.py output into one entry per organization per document."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return entries_from(json.loads(path.read_text(encoding="utf-8")))
+
+
+def entries_from(data) -> list[dict]:
+    """One entry per organization per document, from step 2 results (failed sources skipped)."""
     documents = data if isinstance(data, list) else [data]
     entries = []
     for document in documents:
@@ -161,6 +165,33 @@ def load_entries(path: Path) -> list[dict]:
             if organization.get("organization_name"):
                 entries.append({**organization, "source_url": document["source_url"]})
     return entries
+
+
+def merge_organizations(documents: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    """Step 2 results -> (organizations, left_out). No files, no Gemini: cheap enough to run
+    after every source to count how many organizations have been found so far."""
+    organizations = [merge_group(g) for g in group_entries(entries_from(documents))]
+    organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
+    if include_indirect:
+        return organizations, []
+    return ([o for o in organizations if o["relevance"] != "indirect"],
+            [o for o in organizations if o["relevance"] == "indirect"])
+
+
+def save_merged(records: list[dict], json_path: Path, csv_path: Path, write_csv_fn) -> None:
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_csv_fn(records, csv_path)
+
+
+def run_merge(workspace: Workspace, include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    """Step 3 for a workspace: merge its organization extractions and save JSON + CSV."""
+    path = workspace.extractions_file("Organizations")
+    documents = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    organizations, left_out = merge_organizations(documents, include_indirect)
+    save_merged(organizations, workspace.merged_json("Organizations"), workspace.merged_csv("Organizations"), write_csv)
+    return organizations, left_out
 
 
 COLUMNS = ["Type", "Organization", "Other names", "What they do (focus area)", "Activities",
@@ -219,24 +250,17 @@ def main() -> None:
     args.csv = args.csv or merged_dir(args.country) / "organizations.csv"
 
     try:
-        entries = load_entries(args.input)
+        documents = json.loads(args.input.read_text(encoding="utf-8"))
+        entries = entries_from(documents)
     except (OSError, json.JSONDecodeError, KeyError) as error:
         sys.exit(f"Couldn't read {show(args.input)}: {getattr(error, 'strerror', None) or error}")
 
-    organizations = [merge_group(g) for g in group_entries(entries)]
-    organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
+    organizations, indirect = merge_organizations(documents, args.include_indirect)
+    if indirect:
+        names = ", ".join(o["organization_name"] for o in indirect)
+        print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): {names}")
 
-    if not args.include_indirect:
-        indirect = [o for o in organizations if o["relevance"] == "indirect"]
-        organizations = [o for o in organizations if o["relevance"] != "indirect"]
-        if indirect:
-            names = ", ".join(o["organization_name"] for o in indirect)
-            print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): {names}")
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.csv.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(organizations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    write_csv(organizations, args.csv)
+    save_merged(organizations, args.out, args.csv, write_csv)
     print(f"{len(entries)} entries from documents -> {len(organizations)} organizations")
     print(f"Saved {show(args.out)} and {show(args.csv)}")
 

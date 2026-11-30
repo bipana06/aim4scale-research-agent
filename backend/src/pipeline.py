@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Run the whole research pipeline for one country, sector and set of categories.
+
+The steps are the existing scripts, called as functions:
+
+    0 profile    country_profile.ensure_profile      (once per country and sector)
+    1 discover   source_discovery.discover_sources   (SerpAPI, cached)
+    1.5 triage   source_triage.triage_sources        (Gemini scores title + snippet)
+    - download   source_discovery.download_pdfs      (only PDFs triage picked, if asked)
+    2 extract    read_document.run_extraction        (Gemini reads documents, quotes checked)
+    3 merge      merge_*.run_merge                   (one row per entity, no Gemini)
+    4 export     export_sheets.export_workbook       (no Gemini)
+
+Where the tokens go, and how this keeps them down without weakening evidence:
+    - Gemini reads whole documents only in step 2, which is by far the largest cost. It
+      reads triaged sources best first and stops once `target_entries` entities have been
+      found for a category (counted with the merge step, which is free), or after
+      `max_sources` new sources, whichever comes first.
+    - Triage (step 1.5) sees only titles and snippets, 40 per call.
+    - Sources already extracted (in this session, or with the same prompt in another
+      session of the same country) are not read again; profile and searches are cached.
+Progress goes through a Reporter, so the app can show it while a job runs.
+
+Command line (from backend/):
+    python src/pipeline.py --country Cambodia --categories Organizations --target 10
+    python src/pipeline.py --country Cambodia --categories Organizations,Projects --session demo
+"""
+
+import argparse
+import csv
+import json
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
+from common.env import load_env
+from common.paths import CATEGORIES, Workspace, canonical_category, relative_to_country
+from common.progress import Reporter
+
+import country_profile
+import export_sheets
+import extract_digital
+import extract_projects
+import merge_digital
+import merge_organizations
+import merge_projects
+import read_document
+import source_discovery
+import source_triage
+
+EXTRACTORS = {
+    "Organizations": read_document.SPEC,
+    "Projects": extract_projects.SPEC,
+    "Digital": extract_digital.SPEC,
+}
+
+# Projects before Digital: the Digital sheet also lists tools named in project documents.
+ORDER = ["Organizations", "Projects", "Digital"]
+
+# The steps the app shows, in order: (key, label).
+STEPS = [
+    ("profile", "Building country profile"),
+    ("discover", "Discovering sources"),
+    ("triage", "Filtering and ranking sources"),
+    ("download", "Downloading documents"),
+    ("extract", "Reading documents and extracting information"),
+    ("verify", "Verifying evidence"),
+    ("merge", "Updating research tables"),
+    ("export", "Exporting workbook"),
+]
+
+
+@dataclass
+class ResearchParams:
+    country: str
+    sector: str = "Livestock"
+    categories: list[str] = field(default_factory=lambda: ["Organizations"])
+    target_entries: int = 10        # per category: stop reading once this many are found
+    max_sources: int = 25           # per category and run: cost ceiling on documents read
+    download_pdfs: bool = False     # keep local copies of the PDFs that will be read
+    seed_orgs: list[str] = field(default_factory=list)
+    instructions: str = ""          # the user's focus; steers triage
+    extra_queries: list[str] = field(default_factory=list)
+    mode: str = "standard"          # discovery breadth: quick | standard | comprehensive
+    min_score: int = 2              # triage score needed to read a source
+    workers: int = 3                # documents read at once
+    model: Optional[str] = None     # extraction model (default: GEMINI_MODEL)
+    triage_model: Optional[str] = None  # default: GEMINI_TRIAGE_MODEL, else GEMINI_MODEL
+    skip_discovery: bool = False    # reuse the workspace's source lists as they are
+    use_search_cache: bool = True
+    refresh_profile: bool = False
+
+    def __post_init__(self) -> None:
+        self.categories = [canonical_category(c) for c in self.categories]
+        unknown = [c for c in self.categories if c not in CATEGORIES]
+        if unknown or not self.categories:
+            raise ValueError(f"Choose categories from {', '.join(CATEGORIES)}")
+        if self.target_entries < 1 or self.max_sources < 1:
+            raise ValueError("target_entries and max_sources must be at least 1")
+        self.categories = [c for c in ORDER if c in self.categories]
+
+
+def entity_counter(category: str) -> Callable[[list[dict]], int]:
+    """How many distinct entities the step 2 results add up to, after merging.
+
+    Only entities found in the category's own sources count toward the target (a tool
+    merely named in a project document is too thin to stop the search for).
+    """
+    if category == "Organizations":
+        return lambda results: len(merge_organizations.merge_organizations(results)[0])
+    if category == "Projects":
+        return lambda results: len(merge_projects.merge_projects(results)[0])
+    return lambda results: len(merge_digital.merge_digital(results)[0])
+
+
+def _sources_to_read(workspace: Workspace, category: str, limit: int) -> list[dict]:
+    """The triaged rows step 2 will read this run: marked read, not yet extracted, best first."""
+    rows = read_document.read_csv_sources(workspace.source_list(category))
+    done = {r["source_url"] for r in read_document.load_results(workspace.extractions_file(category))
+            if "error" not in r}
+    return [r for r in rows if r["url"].strip() not in done][:limit]
+
+
+def _save_local_paths(workspace: Workspace, category: str, rows: list[dict]) -> None:
+    """Write download results (local_path, status) back into the triaged list."""
+    path = workspace.triaged_csv(category)
+    if not path.exists():
+        return
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+        all_rows, fieldnames = list(reader), reader.fieldnames or []
+    updates = {r["url"]: r for r in rows}
+    for row in all_rows:
+        if row["url"] in updates:
+            for key in ("local_path", "discovery_status", "retrieval_error", "content_type"):
+                row[key] = updates[row["url"]].get(key, row.get(key, ""))
+    source_triage.save(all_rows, fieldnames, path)
+
+
+def run_research(params: ResearchParams, workspace: Workspace,
+                 reporter: Optional[Reporter] = None) -> dict:
+    """Run every step for params in workspace. Failures of single documents or categories
+    are recorded and the run carries on; returns a summary for the job record."""
+    reporter = reporter or Reporter()
+    summary: dict = {"params": asdict(params), "workspace": str(workspace.root), "categories": {}}
+    cats = params.categories
+    for category in cats:
+        summary["categories"][category] = {}
+
+    # 0. Profile: shared by all sessions of the country, built once.
+    reporter.step("profile", STEPS[0][1])
+    try:
+        path, profile, built = country_profile.ensure_profile(params.country, params.sector,
+                                                              params.refresh_profile)
+        reporter.log(f"{'Built' if built else 'Using saved'} profile {relative_to_country(params.country, path)}")
+    except Exception as error:  # discovery still works with generic queries
+        reporter.failure("country profile", f"{type(error).__name__}: {error}")
+
+    # 1. Discover.
+    reporter.step("discover", STEPS[1][1])
+    for category in cats:
+        if reporter.cancelled():
+            return summary
+        if params.skip_discovery and workspace.sources_csv(category).exists():
+            reporter.log(f"{category}: reusing the existing source list")
+            continue
+        try:
+            rows = source_discovery.discover_sources(
+                workspace, params.sector, category, params.mode,
+                seed_orgs=params.seed_orgs if category == "Organizations" else None,
+                extra_queries=params.extra_queries, use_cache=params.use_search_cache)
+        except Exception as error:
+            reporter.failure(f"{category} discovery", f"{type(error).__name__}: {error}")
+            continue
+        reporter.add("sources_discovered", len(rows))
+        summary["categories"][category]["sources"] = len(rows)
+        reporter.log(f"{category}: {len(rows)} sources in the list")
+
+    # 1.5 Triage.
+    reporter.step("triage", STEPS[2][1])
+    for category in cats:
+        if reporter.cancelled():
+            return summary
+        if not workspace.sources_csv(category).exists():
+            continue
+        try:
+            ranked, calls = source_triage.triage_sources(
+                workspace, category, params.sector, params.min_score, model=params.triage_model,
+                focus=params.instructions, log=reporter.log)
+        except Exception as error:
+            reporter.failure(f"{category} triage", f"{type(error).__name__}: {error}")
+            continue
+        reporter.add("llm_calls", calls)
+        marked = sum(1 for r in ranked if r["read"] == "yes")
+        reporter.add("sources_to_read", marked)
+        summary["categories"][category]["marked_to_read"] = marked
+
+    # Download: only PDFs among the sources step 2 will actually read this run.
+    reporter.step("download", STEPS[3][1])
+    if not params.download_pdfs:
+        reporter.log("Not downloading (PDFs are read in memory; turn on Download PDFs to keep copies)")
+    else:
+        for category in cats:
+            if not workspace.source_list(category).exists():
+                continue
+            rows = _sources_to_read(workspace, category, params.max_sources)
+            before = {r["url"]: r.get("local_path") for r in rows}
+            source_discovery.download_pdfs(rows, str(workspace.downloads_dir), params.country,
+                                           max_downloads=params.max_sources)
+            for row in rows:
+                if row.get("local_path") and not before[row["url"]]:
+                    reporter.add("pdfs_downloaded")
+                    reporter.file(row["local_path"])
+                elif row.get("discovery_status") == "Download failed":
+                    reporter.failure(row["url"], f"download failed: {row.get('retrieval_error')}")
+            _save_local_paths(workspace, category, rows)
+
+    # 2. Extract, best sources first, stopping at the target.
+    reporter.step("extract", STEPS[4][1])
+    for category in cats:
+        if reporter.cancelled():
+            return summary
+        if not workspace.source_list(category).exists():
+            reporter.log(f"{category}: no source list; skipping")
+            continue
+        count = entity_counter(category)
+        target = params.target_entries
+        try:
+            results = read_document.run_extraction(
+                EXTRACTORS[category], workspace, sector=params.sector,
+                limit=params.max_sources, model=params.model, workers=params.workers,
+                stop_when=lambda results, count=count: count(results) >= target,
+                reporter=reporter)
+        except Exception as error:
+            reporter.failure(f"{category} extraction", f"{type(error).__name__}: {error}")
+            continue
+        found = count(results)
+        summary["categories"][category].update(entities=found, target=target,
+                                               target_reached=found >= target)
+        reporter.add("entities_extracted", found)
+        reporter.log(f"{category}: {found} entities found (target {target})"
+                     + ("" if found >= target else " — target not reached; expand research to find more"))
+
+    # Verification happens inside step 2 (every quote is checked against the document text
+    # as soon as it is extracted); this step reports the outcome per category.
+    reporter.step("verify", STEPS[5][1])
+    for category in cats:
+        results = read_document.load_results(workspace.extractions_file(category))
+        ok = [r for r in results if "error" not in r]
+        key = EXTRACTORS[category].items_key
+        quotes = sum(len(e.get("evidence", [])) for r in ok for e in r[key])
+        missing = sum(r.get("unmatched_evidence_count", 0) for r in ok)
+        summary["categories"][category].update(documents_read=len(ok),
+                                               documents_failed=len(results) - len(ok),
+                                               quotes=quotes, quotes_not_found=missing)
+        reporter.log(f"{category}: {quotes} quotes checked, {missing} not found in their source")
+
+    # 3. Merge.
+    reporter.step("merge", STEPS[6][1])
+    merges = {"Organizations": merge_organizations.run_merge, "Projects": merge_projects.run_merge,
+              "Digital": merge_digital.run_merge}
+    for category in cats:
+        try:
+            records, left_out = merges[category](workspace)
+        except Exception as error:
+            reporter.failure(f"{category} merge", f"{type(error).__name__}: {error}")
+            continue
+        summary["categories"][category].update(rows=len(records), left_out_indirect=len(left_out))
+        reporter.log(f"{category}: {len(records)} rows ({len(left_out)} indirectly related left out)")
+
+    # 4. Export.
+    reporter.step("export", STEPS[7][1])
+    try:
+        output, counts = export_sheets.export_workbook(workspace)
+        summary["workbook"] = str(output)
+        reporter.file(str(output))
+        reporter.log(f"Saved {output.name}: {counts['rows']}")
+    except Exception as error:
+        reporter.failure("export", f"{type(error).__name__}: {error}")
+
+    summary["counters"] = dict(reporter.counters)
+    summary["failures"] = list(reporter.failures)
+    return summary
+
+
+def main() -> None:
+    load_env()
+    p = argparse.ArgumentParser(description="Run the research pipeline end to end.")
+    p.add_argument("--country", required=True)
+    p.add_argument("--sector", default="Livestock")
+    p.add_argument("--categories", default="Organizations", help="comma-separated, e.g. Organizations,Projects")
+    p.add_argument("--target", type=int, default=10, help="stop reading once this many entities are found (per category)")
+    p.add_argument("--max-sources", type=int, default=25, help="most new sources read per category")
+    p.add_argument("--mode", default="standard", choices=list(source_discovery.MODES))
+    p.add_argument("--download-pdfs", action="store_true")
+    p.add_argument("--seed-orgs", default="", help="comma-separated organization names")
+    p.add_argument("--instructions", default="", help="focus for this run, e.g. 'government agencies'")
+    p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--triage-model", help="model for triage (default: GEMINI_MODEL)")
+    p.add_argument("--skip-discovery", action="store_true", help="reuse the existing source lists")
+    p.add_argument("--session", help="session workspace id (default: the country folder itself)")
+    args = p.parse_args()
+
+    params = ResearchParams(
+        country=args.country, sector=args.sector,
+        categories=[c for c in args.categories.split(",") if c.strip()],
+        target_entries=args.target, max_sources=args.max_sources, mode=args.mode,
+        download_pdfs=args.download_pdfs,
+        seed_orgs=[o.strip() for o in args.seed_orgs.split(",") if o.strip()],
+        instructions=args.instructions, workers=args.workers, triage_model=args.triage_model,
+        skip_discovery=args.skip_discovery)
+    workspace = (Workspace.for_session(args.country, args.session) if args.session
+                 else Workspace.for_country(args.country))
+    summary = run_research(params, workspace)
+    print(json.dumps({k: summary[k] for k in ("categories", "counters", "failures", "workbook")
+                      if k in summary}, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

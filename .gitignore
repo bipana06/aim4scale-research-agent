@@ -45,7 +45,8 @@ htmlcov/
 # Reference documents (contain contact details) and local research data
 Documents/
 data/
-tests/
+# root-level tests/ only: backend/tests holds the code tests and is tracked
+/tests/
 evals/
 # Cloud credentials (service-account key files)
 credentials/

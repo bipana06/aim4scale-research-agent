@@ -5,6 +5,7 @@ backend/.env holds:
     GOOGLE_APPLICATION_CREDENTIALS   service-account key; a relative path is read from the
                                      project folder, e.g. credentials/<key>.json
     GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, GEMINI_MODEL
+    GEMINI_TRIAGE_MODEL              optional cheaper model for triage (step 1.5)
 """
 
 import os
@@ -28,6 +29,12 @@ def load_env() -> None:
 
 def gemini_model() -> str:
     return os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+
+
+def triage_model() -> str:
+    """Model for triage, which only scores titles and snippets: GEMINI_TRIAGE_MODEL when set
+    (a flash model is usually enough and much cheaper), else GEMINI_MODEL."""
+    return os.environ.get("GEMINI_TRIAGE_MODEL") or gemini_model()
 
 
 def gemini_location() -> str:

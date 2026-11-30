@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.paths import extractions_dir, merged_dir, show
+from common.paths import Workspace, extractions_dir, merged_dir, show
 from merge_organizations import _best_name, _distinct, _normalize, name_keys  # shared name matching
 
 # Fields where documents can disagree; status is handled separately (it changes over time).
@@ -172,7 +172,11 @@ def merge_group(group: list[dict]) -> dict:
 
 def load_entries(path: Path) -> list[dict]:
     """Flatten extract_projects.py output into one entry per project per document."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return entries_from(json.loads(path.read_text(encoding="utf-8")))
+
+
+def entries_from(data) -> list[dict]:
+    """One entry per project per document, from step 2 results (failed sources skipped)."""
     documents = data if isinstance(data, list) else [data]
     entries = []
     for document in documents:
@@ -180,6 +184,26 @@ def load_entries(path: Path) -> list[dict]:
             if project.get("project_name") or project.get("project_id"):
                 entries.append({**project, "source_url": document["source_url"]})
     return entries
+
+
+def merge_projects(documents: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    """Step 2 results -> (projects, left_out). No files, no Gemini."""
+    projects = [merge_group(g) for g in group_projects(entries_from(documents))]
+    projects.sort(key=lambda p: (-len(p["sources"]), (p["project_name"] or "").lower()))
+    if include_indirect:
+        return projects, []
+    return ([p for p in projects if p["relevance"] != "indirect"],
+            [p for p in projects if p["relevance"] == "indirect"])
+
+
+def run_merge(workspace: Workspace, include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+    """Step 3 for a workspace: merge its project extractions and save JSON + CSV."""
+    from merge_organizations import save_merged
+    path = workspace.extractions_file("Projects")
+    documents = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    projects, left_out = merge_projects(documents, include_indirect)
+    save_merged(projects, workspace.merged_json("Projects"), workspace.merged_csv("Projects"), write_csv)
+    return projects, left_out
 
 
 COLUMNS = ["Category", "Project", "Project ID", "Approval date", "Start date", "End date", "Status",
@@ -268,20 +292,13 @@ def main() -> None:
     except (OSError, json.JSONDecodeError, KeyError) as error:
         sys.exit(f"Couldn't read {show(args.input)}: {getattr(error, 'strerror', None) or error}")
 
-    projects = [merge_group(g) for g in group_projects(entries)]
-    projects.sort(key=lambda p: (-len(p["sources"]), p["project_name"].lower()))
+    projects, indirect = merge_projects(json.loads(args.input.read_text(encoding="utf-8")), args.include_indirect)
+    if indirect:
+        print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
+              + ", ".join(p["project_name"] or p["project_id"] or "?" for p in indirect))
 
-    if not args.include_indirect:
-        indirect = [p for p in projects if p["relevance"] == "indirect"]
-        projects = [p for p in projects if p["relevance"] != "indirect"]
-        if indirect:
-            print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
-                  + ", ".join(p["project_name"] for p in indirect))
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.csv.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(projects, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    write_csv(projects, args.csv)
+    from merge_organizations import save_merged
+    save_merged(projects, args.out, args.csv, write_csv)
     conflicted = sum(1 for p in projects if p["conflicts"])
     print(f"{len(entries)} entries from documents -> {len(projects)} projects ({conflicted} with conflicting values)")
     print(f"Saved {show(args.out)} and {show(args.csv)}")

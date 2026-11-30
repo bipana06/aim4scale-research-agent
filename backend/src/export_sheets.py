@@ -21,6 +21,7 @@ import json
 import sys
 from datetime import date
 from pathlib import Path
+from typing import Optional
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -31,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` impo
 import merge_digital
 import merge_organizations
 import merge_projects
-from common.paths import country_dir, merged_dir, show
+from common.paths import Workspace, country_dir, merged_dir, show
 
 # sheet name, merged file, row builder, column order, name field
 SHEETS = [
@@ -120,33 +121,25 @@ def evidence_rows(sheet: str, records: list[dict], name_field: str) -> list[dict
     ]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Export the merged sheets to one Excel workbook.")
-    parser.add_argument("--country", default="Cambodia", help="country folder (default: Cambodia)")
-    parser.add_argument("--out", type=Path, help="output .xlsx (default: data/countries/<Country>/<Country>_research.xlsx)")
-    args = parser.parse_args()
-    folder = country_dir(args.country)
-    output = args.out or folder / f"{folder.name}_research.xlsx"
+def build_workbook(records_by_sheet: dict[str, list[dict]], title: str) -> tuple[Workbook, dict]:
+    """Build the research workbook from merged records, e.g. {"Organizations": [...]}.
 
+    Sheets with no entry in records_by_sheet are left out. The app passes its latest
+    (edited) records here; the command line passes the merged/*.json files.
+    Returns the workbook and counts {"rows": {...}, "conflicts", "review", "quotes"}.
+    """
     wb = Workbook()
     wb.remove(wb.active)
-    conflicts, review, evidence, counts = [], [], [], []
-    for sheet, filename, table_rows, columns, name_field in SHEETS:
-        path = merged_dir(args.country) / filename
-        if not path.exists():
-            print(f"No {show(path)} yet; skipping the {sheet} tab")
+    conflicts, review, evidence, counts = [], [], [], {}
+    for sheet, _filename, table_rows, columns, name_field in SHEETS:
+        if sheet not in records_by_sheet:
             continue
-        try:
-            records = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            sys.exit(f"Couldn't read {show(path)}: {getattr(error, 'strerror', None) or error}")
+        records = records_by_sheet[sheet]
         add_table(wb, sheet, columns, table_rows(records))
         conflicts += conflict_rows(sheet, records, name_field)
         review += review_rows(sheet, records, name_field)
         evidence += evidence_rows(sheet, records, name_field)
-        counts.append(f"{sheet}: {len(records)} rows")
-    if not counts:
-        sys.exit("Nothing to export: run the merge scripts (step 3) first.")
+        counts[sheet] = len(records)
 
     add_table(wb, "Conflicts", ["Sheet", "Name", "Field", "Value", "Source"], conflicts)
     add_table(wb, "Needs review", ["Sheet", "Name", "Issue", "Sources"], review)
@@ -154,8 +147,8 @@ def main() -> None:
 
     about = wb.create_sheet("About")
     for line in [
-        f"{folder.name} research, exported {date.today().isoformat()}",
-        "; ".join(counts),
+        f"{title} research, exported {date.today().isoformat()}",
+        "; ".join(f"{sheet}: {n} rows" for sheet, n in counts.items()),
         "",
         "Every row is machine-extracted and marked needs_review until a person has checked it.",
         "[1], [2] ... refer to the numbered URLs in that row's Sources column.",
@@ -167,14 +160,57 @@ def main() -> None:
         about.append([line])
     about.column_dimensions["A"].width = 120
     about["A1"].font = Font(bold=True, size=13)
+    return wb, {"rows": counts, "conflicts": len(conflicts), "review": len(review), "quotes": len(evidence)}
 
+
+def load_merged(merged_folder: Path) -> dict[str, list[dict]]:
+    """Whichever merged/*.json files exist, by sheet name."""
+    records = {}
+    for sheet, filename, *_ in SHEETS:
+        path = merged_folder / filename
+        if path.exists():
+            records[sheet] = json.loads(path.read_text(encoding="utf-8"))
+    return records
+
+
+def export_workbook(workspace: Workspace, output: Optional[Path] = None) -> tuple[Path, dict]:
+    """Step 4 for a workspace: write its merged results to one .xlsx."""
+    records = load_merged(workspace.root / "merged")
+    if not records:
+        raise ValueError("Nothing to export: run the merge step first.")
+    output = output or workspace.workbook
+    wb, counts = build_workbook(records, workspace.country)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output)
+    return output, counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export the merged sheets to one Excel workbook.")
+    parser.add_argument("--country", default="Cambodia", help="country folder (default: Cambodia)")
+    parser.add_argument("--out", type=Path, help="output .xlsx (default: data/countries/<Country>/<Country>_research.xlsx)")
+    args = parser.parse_args()
+    folder = country_dir(args.country)
+    output = args.out or folder / f"{folder.name}_research.xlsx"
+
+    try:
+        records = load_merged(merged_dir(args.country))
+    except (OSError, json.JSONDecodeError) as error:
+        sys.exit(f"Couldn't read the merged files: {getattr(error, 'strerror', None) or error}")
+    for sheet, filename, *_ in SHEETS:
+        if sheet not in records:
+            print(f"No {show(merged_dir(args.country) / filename)} yet; skipping the {sheet} tab")
+    if not records:
+        sys.exit("Nothing to export: run the merge scripts (step 3) first.")
+
+    wb, counts = build_workbook(records, folder.name)
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
         wb.save(output)
     except PermissionError:
         sys.exit(f"Couldn't write {show(output)}: close it in Excel and run again.")
-    print("; ".join(counts))
-    print(f"{len(conflicts)} conflicting values, {len(review)} rows to review, {len(evidence)} quotes")
+    print("; ".join(f"{sheet}: {n} rows" for sheet, n in counts["rows"].items()))
+    print(f"{counts['conflicts']} conflicting values, {counts['review']} rows to review, {counts['quotes']} quotes")
     print(f"Saved {show(output)}")
 
 

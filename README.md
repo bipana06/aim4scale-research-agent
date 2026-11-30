@@ -32,6 +32,8 @@ aim4scale-research-agent/
       extract_digital.py    # step 2 (digital): read sources, extract digital tools
       merge_digital.py      # step 3 (digital): one row per tool
       export_sheets.py      # step 4: one Excel workbook with all sheets
+      pipeline.py           # steps 0-4 in one call (used by the app; also a command)
+    tests/                  # pytest, no network: search and Gemini are faked
     data/                   # generated, not committed
       cache/search/         # shared by all countries
       countries/<Country>/  # everything for one country
@@ -42,6 +44,8 @@ aim4scale-research-agent/
         extractions/        # step 2 results
         merged/             # step 3 results
         <Country>_research.xlsx # step 4 workbook
+        cache/extractions/  # step 2 results per document, reused across sessions
+        sessions/<id>/      # an app session: its own sources/, extractions/, merged/, runs/
   frontend/                 # later
 ```
 
@@ -58,6 +62,21 @@ cp backend/.env.example backend/.env    # then fill it in
 Put the service-account key in `credentials/` and point `GOOGLE_APPLICATION_CREDENTIALS` at it
 (`credentials/<file>.json`; relative paths are read from the project folder). Set `GEMINI_MODEL`
 to a model your Vertex project can use.
+
+## Run everything at once
+
+```
+python src/pipeline.py --country Cambodia --categories Organizations --target 10
+python src/pipeline.py --country Cambodia --categories Organizations,Projects,Digital --session my-run --download-pdfs
+```
+
+Runs steps 0 to 4 in order. `--target` is the number of entities wanted per category: step 2
+reads triaged sources best first and stops once the merged results reach it (`--max-sources`,
+default 25, caps the documents read per category). `--session NAME` keeps the results in
+`sessions/NAME/` instead of the country folder. `--instructions "..."` steers triage,
+`--seed-orgs` adds organization lookups, `--mode` sets search breadth, `--skip-discovery`
+reuses the existing source lists. With `--download-pdfs`, only PDFs triage picked to read are
+downloaded. Rerunning in the same workspace only searches, scores and reads what is new.
 
 ## Run steps
 
@@ -110,7 +129,7 @@ Scores every source 0-3 from its title, snippet and domain only (no document is 
 40 sources per Gemini call, with a one-line reason. Writes `sources/<category>_triaged.csv`
 (+ `.json`): the same rows, best first, plus `triage_rank`, `triage_score`, `triage_label`,
 `triage_reason` and `read` (yes/no). By default score 2 or 3 is marked to read (`--min-score`);
-`--top N` marks the best N instead. Rows triage couldn't score are kept and marked to read.
+`--top N` marks the best N instead. `--focus "..."` adds the researcher's focus to the scoring prompt. Rows triage couldn't score are kept and marked to read.
 Rerunning only scores new rows (`--rescore` scores all again). The cheaper model is usually
 enough: `--model gemini-3.1-flash-lite`. You can edit the `read` column by hand.
 
@@ -125,6 +144,17 @@ Reads `sources/<category>_triaged.csv` when triage has run (skipping rows marked
 best first), otherwise `sources/<category>_sources.csv`. Uses downloaded PDFs when `local_path` points to one, and
 writes `extractions/<category>_extractions.json`, saving after every source. One Gemini call per
 source for most documents.
+
+Shared by all three extractors (`read_document.run_extraction`):
+- Sources already extracted in the output file are skipped; failed ones are retried. `--limit`
+  caps how many new sources are read.
+- Each document's result is cached in `cache/extractions/`, keyed by URL, sector, model and a
+  fingerprint of the prompt and schema, so another session (or a rerun) never pays twice for the
+  same document, and editing a prompt automatically invalidates old results (`--no-cache` to
+  force a re-read).
+- `--workers` (default 3) documents are read at once; Gemini rate limits and server errors are
+  retried with backoff. A failed document (403, scanned PDF without a text layer, bad output)
+  is recorded with its error and the run continues.
 
 **Step 3. Merge organizations across documents**
 
@@ -201,7 +231,7 @@ a clickable source link) and About. Close the file in Excel before rerunning.
 
 **Not done**
 
-- Gap filling, evaluation against a finished sheet, and a one-command pipeline run.
+- Gap filling and evaluation against a finished sheet.
 - Tavily as an alternative search provider (a separate script exists and should be merged behind `common/search.py`).
 
 ## Next steps (in order)
@@ -215,6 +245,12 @@ a clickable source link) and About. Close the file in Excel before rerunning.
 8. **`run_pipeline.py`:** run steps 0 to 8 for a country and sector in one command, with a human review pause before export.
 9. **`draft_report.py` (optional):** build a report from verified rows only, in the structure you used for Cambodia.
 10. **API and frontend:** add `backend/api/` (FastAPI) to start runs and read results, then a frontend (Streamlit first, a web app if colleagues need it).
+
+## Tests
+
+```
+cd backend && ../venv/bin/python -m pytest
+```
 
 ## Principles
 

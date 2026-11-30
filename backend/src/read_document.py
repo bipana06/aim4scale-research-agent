@@ -16,12 +16,17 @@ Settings (Vertex AI project, key file, model) come from backend/.env; see common
 
 import argparse
 import csv
+import hashlib
+import inspect
 import json
 import os
 import re
 import sys
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Callable, Literal, Optional, Union
 
 import httpx
 import pymupdf
@@ -31,8 +36,10 @@ from google.genai import errors, types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.env import gemini_location, gemini_model, load_env
-from common.paths import extractions_dir, resolve_local_path, show, sources_csv, triaged_csv
+from common.env import gemini_model, load_env
+from common.llm import get_client
+from common.paths import Workspace, extractions_dir, resolve_local_path, show
+from common.progress import Reporter
 
 USER_AGENT = "aim4scale-research-agent/0.1"
 TIMEOUT_SECONDS = 60
@@ -398,6 +405,10 @@ def _check_evidence(
     return unmatched
 
 
+def _clean_organization(organization: OrganizationExtraction) -> None:
+    organization.contact_details.website = _plain_url(organization.contact_details.website)
+
+
 def extract_document(
     client: genai.Client,
     model: str,
@@ -414,35 +425,124 @@ def extract_document(
          "unmatched_evidence_count"}. Each organization also carries its own
          unmatched_evidence_count. A source with no qualifying organizations has an empty list.
     """
+    return extract_source(SPEC, client, model, source_url, country, sector, snippet, local_file)
+
+
+# ─── Shared extraction engine (Organizations, Projects and Digital all use it) ──────────
+
+
+@dataclass(frozen=True)
+class ExtractorSpec:
+    """What differs between the three extractors; everything else is shared below.
+
+    items_key: the list in each result holding the extracted records ("organizations",
+    "projects" or "tools"). extract_chunk asks Gemini about one chunk of text and returns
+    the document schema; merge_chunks folds the chunks of one document into one record per
+    entity; postprocess tidies a record after its quotes are checked.
+    """
+
+    category: str
+    items_key: str
+    schema: type
+    extract_chunk: Callable[..., BaseModel]
+    merge_chunks: Callable[[list], list]
+    postprocess: Optional[Callable[[BaseModel], None]] = None
+
+    @property
+    def version(self) -> str:
+        """Fingerprint of the prompt and schema. Editing either changes it, so cached
+        results produced by an older prompt are never reused."""
+        text = (inspect.getsource(self.extract_chunk) + inspect.getsource(self.merge_chunks)
+                + json.dumps(self.schema.model_json_schema(), sort_keys=True))
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+SPEC = ExtractorSpec("Organizations", "organizations", DocumentExtraction,
+                     _extract_chunk, _merge_extractions, _clean_organization)
+
+RETRY_CODES = {429, 500, 502, 503, 504}  # rate limits and transient server errors
+LLM_ATTEMPTS = 4
+
+
+def _call_with_retry(call: Callable[[], BaseModel], reporter: Optional[Reporter]) -> BaseModel:
+    """Run one Gemini call, retrying rate limits and server errors with backoff.
+
+    Malformed output (ValidationError) is retried once: it is usually a one-off. Other
+    errors (bad request, permission) fail at once, since retrying would only cost money.
+    """
+    for attempt in range(1, LLM_ATTEMPTS + 1):
+        if reporter:
+            reporter.add("llm_calls")
+        try:
+            return call()
+        except errors.APIError as error:
+            if error.code not in RETRY_CODES or attempt == LLM_ATTEMPTS:
+                raise
+            wait_seconds = 5 * 2 ** (attempt - 1)
+        except ValidationError:
+            if attempt >= 2:
+                raise
+            wait_seconds = 1
+        if reporter:
+            reporter.log(f"  Gemini call failed (attempt {attempt}); retrying in {wait_seconds}s")
+        time.sleep(wait_seconds)
+    raise AssertionError("unreachable")
+
+
+def extract_source(
+    spec: ExtractorSpec,
+    client: genai.Client,
+    model: str,
+    source_url: str,
+    country: str,
+    sector: str = "Livestock",
+    snippet: str = "",
+    local_file: Optional[Path] = None,
+    reporter: Optional[Reporter] = None,
+) -> dict:
+    """Read one source, extract every record of spec's kind, and check every quote.
+
+    The document is read once; long documents are split into labelled chunks (one Gemini
+    call each) and the chunk results are combined per entity before quotes are checked
+    against the full text.
+    """
     document = read_document(source_url, local_file)
     chunks = _chunks(document["pages"])
     if not chunks:
+        if document["kind"] == "pdf" and document["pages"]:
+            raise ValueError(f"No text layer in this {len(document['pages'])}-page PDF; "
+                             "it is probably scanned and needs OCR.")
         raise ValueError("No readable text was extracted from this source.")
 
     extractions = [
-        _extract_chunk(client, model, country, sector, source_url, document["title"], snippet, text)
+        _call_with_retry(
+            lambda text=text: spec.extract_chunk(client, model, country, sector, source_url,
+                                                 document["title"], snippet, text),
+            reporter,
+        )
         for text in chunks
     ]
-    organizations = []
-    for organization in _merge_extractions(extractions):
-        unmatched = _check_evidence(organization, document["pages"], source_url)
-        organization.contact_details.website = _plain_url(organization.contact_details.website)
-        organizations.append({**organization.model_dump(), "unmatched_evidence_count": unmatched})
+    records = []
+    for record in spec.merge_chunks(extractions):
+        unmatched = _check_evidence(record, document["pages"], source_url)
+        if spec.postprocess:
+            spec.postprocess(record)
+        records.append({**record.model_dump(), "unmatched_evidence_count": unmatched})
 
     return {
         "source_url": source_url,
         "document_title": document["title"],
         "document_kind": document["kind"],
-        "organizations": organizations,
-        "unmatched_evidence_count": sum(o["unmatched_evidence_count"] for o in organizations),
+        spec.items_key: records,
+        "unmatched_evidence_count": sum(r["unmatched_evidence_count"] for r in records),
     }
 
 
-def read_csv_sources(path: Path, limit: Optional[int]) -> list[dict[str, str]]:
+def read_csv_sources(path: Path, limit: Optional[int] = None) -> list[dict[str, str]]:
     """Load source URLs and their context from a source list.
 
     A triaged list (with a "read" column) is already sorted best first; rows marked
-    read = no are skipped before --limit is applied.
+    read = no are skipped before limit is applied.
     """
     with path.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
@@ -463,17 +563,129 @@ def read_csv_sources(path: Path, limit: Optional[int]) -> list[dict[str, str]]:
     return unique_rows[:limit] if limit is not None else unique_rows
 
 
-def _make_client() -> tuple[genai.Client, str]:
-    """Vertex AI client and model name, from backend/.env (see common/env.py)."""
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if not project:
-        raise ValueError("Set GOOGLE_CLOUD_PROJECT in backend/.env.")
-    credential_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if credential_path and not Path(credential_path).is_file():
-        raise ValueError(f"GOOGLE_APPLICATION_CREDENTIALS does not exist: {credential_path}")
+def load_results(path: Path) -> list[dict]:
+    """Earlier step 2 output (a list of per-source results), or [] if there is none."""
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, list) else [data]
 
-    client = genai.Client(vertexai=True, project=project, location=gemini_location())
-    return client, gemini_model()
+
+def _cache_file(spec: ExtractorSpec, version: str, workspace: Workspace, model: str, sector: str, url: str) -> Path:
+    key = hashlib.sha256(f"{version}|{model}|{workspace.country}|{sector}|{url}".encode()).hexdigest()
+    return workspace.extraction_cache_dir / spec.category.lower() / f"{key}.json"
+
+
+def _summary(spec: ExtractorSpec, result: dict) -> str:
+    records = result[spec.items_key]
+    direct = sum(1 for r in records if r.get("relevance") == "direct")
+    evidence = sum(len(r.get("evidence", [])) for r in records)
+    return (f"{len(records)} {spec.items_key} ({direct} direct); evidence: {evidence}; "
+            f"quotes not found: {result['unmatched_evidence_count']}")
+
+
+def run_extraction(
+    spec: ExtractorSpec,
+    workspace: Workspace,
+    *,
+    sector: Optional[str] = None,
+    rows: Optional[list[dict]] = None,
+    output: Optional[Path] = None,
+    limit: Optional[int] = None,
+    model: Optional[str] = None,
+    workers: int = 3,
+    use_cache: bool = True,
+    stop_when: Optional[Callable[[list[dict]], bool]] = None,
+    reporter: Optional[Reporter] = None,
+) -> list[dict]:
+    """Step 2 for one category: read the source list best first and extract records.
+
+    Token-saving rules, none of which weakens the evidence checks:
+    - Sources already extracted successfully in this workspace are skipped (rerunning or
+      expanding research only reads new sources); failed ones are retried.
+    - A source another session of the same country already extracted with the same prompt,
+      model and sector is copied from the country's extraction cache instead of re-read.
+    - limit caps how many new sources are read; stop_when (given all results so far) ends
+      the run early, e.g. once the target number of entities is reached.
+    Up to `workers` sources are read at once. Results are saved after every source, so a
+    stopped run keeps its work. Returns every result in the output file.
+    """
+    reporter = reporter or Reporter()
+    output = output or workspace.extractions_file(spec.category)
+    if rows is None:
+        rows = read_csv_sources(workspace.source_list(spec.category))
+    model = model or gemini_model()
+
+    existing = load_results(output)
+    done = {r["source_url"] for r in existing if "error" not in r}
+    todo = [row for row in rows if row["url"].strip() not in done]
+    retry_urls = {row["url"].strip() for row in todo}
+    # Keep every earlier success, and earlier failures that are not being retried now.
+    results = [r for r in existing if "error" not in r or r["source_url"] not in retry_urls]
+    already = len(rows) - len(todo)
+    if limit is not None:
+        todo = todo[:limit]
+    if stop_when and stop_when(results):
+        reporter.log(f"{spec.category}: target already reached by {already} extracted source(s); nothing to read")
+        return results
+    reporter.log(f"{spec.category}: {len(todo)} source(s) to read"
+                 + (f", {already} already extracted" if already else ""))
+    if not todo:
+        return results
+
+    client = get_client()  # created once here, then shared by the worker threads
+    version = spec.version  # reads the prompt's source code, so compute it once per run
+
+    def work(row: dict) -> dict:
+        url = row["url"].strip()
+        row_sector = sector or row.get("sector", "").strip() or "Livestock"
+        cache = _cache_file(spec, version, workspace, model, row_sector, url)
+        if use_cache and cache.exists():
+            reporter.add("documents_cached")
+            return json.loads(cache.read_text(encoding="utf-8"))
+        local_file = resolve_local_path(workspace.country, row.get("local_path", "").strip())
+        try:
+            result = extract_source(spec, client, model, url, workspace.country, row_sector,
+                                    row.get("snippet", "").strip(), local_file, reporter)
+        except Exception as error:  # one bad document must never stop the run
+            return {"source_url": url, "error": f"{type(error).__name__}: {error}"}
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        return result
+
+    pending = iter(todo)
+    running: dict = {}
+    stopped = False
+    workers = max(1, workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # Keep at most `workers` sources in flight, so stopping early wastes little.
+        def submit_next() -> None:
+            row = next(pending, None)
+            if row is not None:
+                running[pool.submit(work, row)] = row["url"].strip()
+
+        for _ in range(workers):
+            submit_next()
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                url = running.pop(future)
+                result = future.result()
+                results = [r for r in results if r["source_url"] != url] + [result]
+                if "error" in result:
+                    reporter.add("documents_failed")
+                    reporter.failure(url, result["error"])
+                else:
+                    reporter.add("documents_processed")
+                    reporter.add("quotes_not_found", result["unmatched_evidence_count"])
+                    reporter.log(f"  {url}\n    {_summary(spec, result)}")
+                _save(results, output, single=False)
+                if not stopped and (reporter.cancelled() or (stop_when and stop_when(results))):
+                    stopped = True
+                    reporter.log("  Target reached or stop requested; not starting more sources.")
+                if not stopped:
+                    submit_next()
+    return results
 
 
 def _save(results: list[dict], output: Path, single: bool) -> None:
@@ -483,120 +695,75 @@ def _save(results: list[dict], output: Path, single: bool) -> None:
     output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def main() -> None:
+def extraction_cli(spec: ExtractorSpec, description: str, single_output_name: str,
+                   choose_category: bool = False) -> None:
+    """The command line shared by read_document.py, extract_projects.py and extract_digital.py."""
     load_env()
-    parser = argparse.ArgumentParser(
-        description="Extract organization information and evidence from PDFs or webpages."
-    )
-    parser.add_argument(
-        "source",
-        nargs="?",
-        help="one PDF path or webpage URL; omit to process the country's step 1 source list",
-    )
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("source", nargs="?",
+                        help=f"one PDF path or webpage URL; omit to process the {spec.category} source list")
     parser.add_argument("--country", default="Cambodia", help="country folder to read and write (default: Cambodia)")
-    parser.add_argument(
-        "--category",
-        default="Organizations",
-        help="which step 1 source list to read (default: Organizations)",
-    )
-    parser.add_argument(
-        "--input-csv",
-        type=Path,
-        help="source list to read instead (default: sources/<category>_triaged.csv if it exists, else <category>_sources.csv)",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        help="output JSON (default: data/countries/<Country>/extractions/<category>_extractions.json)",
-    )
-    parser.add_argument("--limit", type=int, help="maximum CSV rows to process")
-    parser.add_argument("--sector", help="sector to focus the extraction on (default: the CSV's sector, else Livestock)")
+    if choose_category:
+        parser.add_argument("--category", default=spec.category,
+                            help=f"which step 1 source list to read (default: {spec.category})")
+    parser.add_argument("--input-csv", type=Path,
+                        help="source list (default: sources/<category>_triaged.csv if it exists, else <category>_sources.csv)")
+    parser.add_argument("--out", type=Path, help="output JSON (default: the category's file in extractions/)")
+    parser.add_argument("--limit", type=int, help="maximum new sources to read")
+    parser.add_argument("--sector", help="sector to focus on (default: the CSV's sector, else Livestock)")
     parser.add_argument("--model", help="Gemini model (default: GEMINI_MODEL in backend/.env)")
+    parser.add_argument("--workers", type=int, default=3, help="sources read at once (default: 3)")
+    parser.add_argument("--no-cache", action="store_true", help="re-read sources even if already extracted")
     args = parser.parse_args()
 
     if args.source and args.limit is not None:
         parser.error("--limit can only be used when processing the CSV.")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be greater than zero.")
+    if not os.environ.get("GOOGLE_CLOUD_PROJECT"):
+        parser.error("Set GOOGLE_CLOUD_PROJECT in backend/.env.")
+    credentials = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if credentials and not Path(credentials).is_file():
+        parser.error(f"GOOGLE_APPLICATION_CREDENTIALS does not exist: {credentials}")
 
-    country = args.country
+    workspace = Workspace.for_country(args.country)
+    model = args.model or gemini_model()
     if args.source:
-        sources = [
-            {
-                "url": args.source,
-                "country": country,
-                "sector": args.sector or "Livestock",
-                "snippet": "",
-                "local_file": None,
-            }
-        ]
-        default_output = extractions_dir(country) / "single_source_extraction.json"
-    else:
-        triaged = triaged_csv(country, args.category)
-        input_csv = args.input_csv or (triaged if triaged.exists() else sources_csv(country, args.category))
+        output = args.out or extractions_dir(args.country) / single_output_name
         try:
-            rows = read_csv_sources(input_csv, args.limit)
-        except (OSError, csv.Error, ValueError) as error:
-            parser.error(str(error))
-        sources = [
-            {
-                "url": row["url"].strip(),
-                "country": row.get("country", "").strip() or country,
-                "sector": args.sector or row.get("sector", "").strip() or "Livestock",
-                "snippet": row.get("snippet", "").strip(),
-                # A PDF step 1 already downloaded is read from disk instead of fetched again.
-                "local_file": resolve_local_path(country, row.get("local_path", "").strip()),
-            }
-            for row in rows
-        ]
-        if not sources:
-            parser.error(f"No source URLs found in {show(input_csv)}.")
-        print(f"Reading {len(sources)} source(s) from {show(input_csv)}", file=sys.stderr)
-        default_output = extractions_dir(country) / f"{args.category.lower()}_extractions.json"
-
-    try:
-        client, configured_model = _make_client()
-    except ValueError as error:
-        parser.error(str(error))
-    model = args.model or configured_model
-    output = args.out or default_output
-
-    results = []
-    for index, source in enumerate(sources, start=1):
-        where = f"{source['local_file'].name} (downloaded)" if source["local_file"] else source["url"]
-        print(f"[{index}/{len(sources)}] Reading {where}", file=sys.stderr)
-        try:
-            result = extract_document(
-                client,
-                model,
-                source["url"],
-                source["country"],
-                source["sector"],
-                source["snippet"],
-                source["local_file"],
-            )
-        except (
-            httpx.HTTPError,
-            OSError,
-            ValueError,
-            pymupdf.FileDataError,
-            errors.APIError,
-            ValidationError,
-        ) as error:
-            result = {"source_url": source["url"], "error": f"{type(error).__name__}: {error}"}
+            result = extract_source(spec, get_client(), model, args.source, args.country,
+                                    args.sector or "Livestock")
+        except Exception as error:
+            result = {"source_url": args.source, "error": f"{type(error).__name__}: {error}"}
             print(f"  Failed: {result['error']}", file=sys.stderr)
         else:
-            evidence = sum(len(o["evidence"]) for o in result["organizations"])
-            direct = sum(1 for o in result["organizations"] if o["relevance"] == "direct")
-            print(
-                f"  Organizations: {len(result['organizations'])} ({direct} direct); evidence: {evidence}; "
-                f"quotes not found in the document: {result['unmatched_evidence_count']}",
-                file=sys.stderr,
-            )
-        results.append(result)
-        _save(results, output, single=bool(args.source))
+            print(f"  {_summary(spec, result)}", file=sys.stderr)
+        _save([result], output, single=True)
+        print(f"Saved {show(output)}")
+        return
 
+    category = getattr(args, "category", None) or spec.category
+    input_csv = args.input_csv or workspace.source_list(category)
+    try:
+        rows = read_csv_sources(input_csv)
+    except (OSError, csv.Error, ValueError) as error:
+        parser.error(str(error))
+    if not rows:
+        parser.error(f"No source URLs found in {show(input_csv)}.")
+    # read_document.py --category Projects keeps its old output name, projects_extractions.json.
+    default_output = (workspace.extractions_file(spec.category) if category == spec.category
+                      else extractions_dir(args.country) / f"{category.lower()}_extractions.json")
+    output = args.out or default_output
+    print(f"Reading {show(input_csv)}", file=sys.stderr)
+    results = run_extraction(spec, workspace, sector=args.sector, rows=rows, output=output,
+                             limit=args.limit, model=model, workers=args.workers,
+                             use_cache=not args.no_cache)
     print(f"Saved {len(results)} result(s) to {show(output)}")
+
+
+def main() -> None:
+    extraction_cli(SPEC, "Extract organization information and evidence from PDFs or webpages.",
+                   "single_source_extraction.json", choose_category=True)
 
 
 if __name__ == "__main__":

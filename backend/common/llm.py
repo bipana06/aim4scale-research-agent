@@ -5,6 +5,7 @@ Settings come from backend/.env via common.env.load_env(): GOOGLE_APPLICATION_CR
 """
 
 import json
+import logging
 import os
 import re
 import sys
@@ -15,6 +16,10 @@ from google import genai
 from google.genai import types
 
 from common.env import gemini_location, gemini_model
+
+# Thinking models return a "thought_signature" part next to the JSON; the SDK logs a
+# warning for every such response. The JSON is still read correctly, so hide the noise.
+logging.getLogger("google_genai.types").setLevel(logging.ERROR)
 
 _client = None
 

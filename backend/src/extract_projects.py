@@ -18,30 +18,16 @@ Run from backend/ (or anywhere):
 Then: python src/merge_projects.py --country Cambodia
 """
 
-import argparse
-import csv
 import sys
 from pathlib import Path
 from typing import Literal, Optional
 
-import httpx
-import pymupdf
 from google import genai
-from google.genai import errors, types
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from google.genai import types
+from pydantic import BaseModel, ConfigDict, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.env import load_env
-from common.paths import extractions_dir, resolve_local_path, show, sources_csv, triaged_csv
-from read_document import (  # shared step 2 plumbing
-    _check_evidence,
-    _chunks,
-    _make_client,
-    _normalize,
-    _save,
-    read_csv_sources,
-    read_document,
-)
+from read_document import ExtractorSpec, _normalize, extract_source, extraction_cli  # shared step 2 engine
 
 # ─── What Gemini must return ─────────────────────────────────────────────────────────────
 
@@ -229,103 +215,17 @@ def extract_projects(client: genai.Client, model: str, source_url: str, country:
         {"source_url", "document_title", "document_kind", "projects": [...],
          "unmatched_evidence_count"}. Each project carries its own unmatched_evidence_count.
     """
-    document = read_document(source_url, local_file)
-    chunks = _chunks(document["pages"])
-    if not chunks:
-        raise ValueError("No readable text was extracted from this source.")
+    return extract_source(SPEC, client, model, source_url, country, sector, snippet, local_file)
 
-    extractions = [
-        _extract_chunk(client, model, country, sector, source_url, document["title"], snippet, text)
-        for text in chunks
-    ]
-    projects = []
-    for project in _merge_chunks(extractions):
-        unmatched = _check_evidence(project, document["pages"], source_url)
-        projects.append({**project.model_dump(), "unmatched_evidence_count": unmatched})
 
-    return {
-        "source_url": source_url,
-        "document_title": document["title"],
-        "document_kind": document["kind"],
-        "projects": projects,
-        "unmatched_evidence_count": sum(p["unmatched_evidence_count"] for p in projects),
-    }
+SPEC = ExtractorSpec("Projects", "projects", DocumentProjects, _extract_chunk, _merge_chunks)
 
 
 # ─── Command line ────────────────────────────────────────────────────────────────────────
 
 
 def main() -> None:
-    load_env()
-    parser = argparse.ArgumentParser(description="Extract livestock projects and evidence from PDFs or webpages.")
-    parser.add_argument("source", nargs="?", help="one PDF path or webpage URL; omit to process the Projects source list")
-    parser.add_argument("--country", default="Cambodia", help="country folder to read and write (default: Cambodia)")
-    parser.add_argument("--input-csv", type=Path,
-                        help="source list (default: sources/projects_triaged.csv if it exists, else projects_sources.csv)")
-    parser.add_argument("--out", type=Path, help="output JSON (default: extractions/projects.json)")
-    parser.add_argument("--limit", type=int, help="maximum CSV rows to process")
-    parser.add_argument("--sector", help="sector (default: the CSV's sector, else Livestock)")
-    parser.add_argument("--model", help="Gemini model (default: GEMINI_MODEL in backend/.env)")
-    args = parser.parse_args()
-
-    if args.source and args.limit is not None:
-        parser.error("--limit can only be used when processing the CSV.")
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit must be greater than zero.")
-
-    country = args.country
-    if args.source:
-        sources = [{"url": args.source, "country": country, "sector": args.sector or "Livestock",
-                    "snippet": "", "local_file": None}]
-        default_output = extractions_dir(country) / "projects_single_source.json"
-    else:
-        triaged = triaged_csv(country, "Projects")
-        input_csv = args.input_csv or (triaged if triaged.exists() else sources_csv(country, "Projects"))
-        try:
-            rows = read_csv_sources(input_csv, args.limit)
-        except (OSError, csv.Error, ValueError) as error:
-            parser.error(str(error))
-        sources = [
-            {
-                "url": row["url"].strip(),
-                "country": row.get("country", "").strip() or country,
-                "sector": args.sector or row.get("sector", "").strip() or "Livestock",
-                "snippet": row.get("snippet", "").strip(),
-                "local_file": resolve_local_path(country, row.get("local_path", "").strip()),
-            }
-            for row in rows
-        ]
-        if not sources:
-            parser.error(f"No source URLs found in {show(input_csv)}.")
-        print(f"Reading {len(sources)} source(s) from {show(input_csv)}", file=sys.stderr)
-        default_output = extractions_dir(country) / "projects.json"
-
-    try:
-        client, configured_model = _make_client()
-    except ValueError as error:
-        parser.error(str(error))
-    model = args.model or configured_model
-    output = args.out or default_output
-
-    results = []
-    for index, source in enumerate(sources, start=1):
-        where = f"{source['local_file'].name} (downloaded)" if source["local_file"] else source["url"]
-        print(f"[{index}/{len(sources)}] Reading {where}", file=sys.stderr)
-        try:
-            result = extract_projects(client, model, source["url"], source["country"], source["sector"],
-                                      source["snippet"], source["local_file"])
-        except (httpx.HTTPError, OSError, ValueError, pymupdf.FileDataError, errors.APIError, ValidationError) as error:
-            result = {"source_url": source["url"], "error": f"{type(error).__name__}: {error}"}
-            print(f"  Failed: {result['error']}", file=sys.stderr)
-        else:
-            evidence = sum(len(p["evidence"]) for p in result["projects"])
-            direct = sum(1 for p in result["projects"] if p["relevance"] == "direct")
-            print(f"  Projects: {len(result['projects'])} ({direct} direct); evidence: {evidence}; "
-                  f"quotes not found in the document: {result['unmatched_evidence_count']}", file=sys.stderr)
-        results.append(result)
-        _save(results, output, single=False)
-
-    print(f"Saved {len(results)} result(s) to {show(output)}")
+    extraction_cli(SPEC, "Extract livestock projects and evidence from PDFs or webpages.", "projects_single_source.json")
 
 
 if __name__ == "__main__":

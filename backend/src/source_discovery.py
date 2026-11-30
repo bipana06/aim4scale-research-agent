@@ -44,7 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.env import load_env
-from common.paths import (downloads_dir, profile_path, relative_to_country, runs_dir, show,
+from common.paths import (Workspace, downloads_dir, profile_path, relative_to_country, runs_dir, show,
                           sources_csv)
 
 from common.search import serpapi_search, STATS
@@ -309,8 +309,13 @@ def pick_round_robin(items: list[tuple[str, str]], n: int) -> list[str]:
     return picked
 
 
-def build_plan(req: dict, profile: dict, seed_orgs: list[str]) -> list[dict]:
-    """Return a list of {query, language, kind, results}."""
+def build_plan(req: dict, profile: dict, seed_orgs: list[str],
+               extra_queries: Optional[list[str]] = None) -> list[dict]:
+    """Return a list of {query, language, kind, results}.
+
+    extra_queries: extra searches asked for by the user (e.g. when expanding research),
+    run first so they are never cut by the mode's limits.
+    """
     category, mode_name = req["category"], req["research_mode"]
     if category not in QUERY_TEMPLATES:
         raise ValueError(f"Unknown category '{category}'. Choose from: {list(QUERY_TEMPLATES)}")
@@ -322,9 +327,12 @@ def build_plan(req: dict, profile: dict, seed_orgs: list[str]) -> list[dict]:
 
     rendered = [(t, r) for t, tpl in QUERY_TEMPLATES[category]
                 if (r := render(tpl, ctx))]
-    plan = [{"query": q, "language": "en", "kind": "template",
+    plan = [{"query": q.strip(), "language": "en", "kind": "user",
              "results": mode["results_per_query"]}
-            for q in pick_round_robin(rendered, mode["max_queries"])]
+            for q in (extra_queries or []) if q.strip()]
+    plan += [{"query": q, "language": "en", "kind": "template",
+              "results": mode["results_per_query"]}
+             for q in pick_round_robin(rendered, mode["max_queries"])]
 
     if mode_name == "comprehensive":
         for tpl in COMPREHENSIVE_EXTRAS:
@@ -372,8 +380,8 @@ def rank_key(row: dict, category: str) -> tuple:
 
 
 def collect_sources(req: dict, api_key: str, profile: dict, seed_orgs: list[str],
-                    use_cache: bool) -> tuple[list[dict], list[dict]]:
-    plan = build_plan(req, profile, seed_orgs)
+                    use_cache: bool, extra_queries: Optional[list[str]] = None) -> tuple[list[dict], list[dict]]:
+    plan = build_plan(req, profile, seed_orgs, extra_queries)
     gov_domains = profile.get("government_domains") or []
     print(f"\n{len(plan)} queries for {req['country']} / {req['sector']} / {req['category']}\n")
 
@@ -461,7 +469,8 @@ def download_pdfs(rows: list[dict], folder: str, country: str, max_mb: int = 50,
     source list still works on another computer.
     """
     os.makedirs(folder, exist_ok=True)
-    pdfs = [r for r in rows if r["is_pdf"]][:max_downloads]
+    # is_pdf is a bool from step 1, or the text "True"/"False" when rows come from a CSV.
+    pdfs = [r for r in rows if str(r.get("is_pdf")).lower() == "true"][:max_downloads]
     max_bytes = max_mb * 1024 * 1024
     print(f"\nDownloading up to {len(pdfs)} PDFs into '{show(folder)}/' ...")
 
@@ -551,20 +560,55 @@ def save_results(rows: list[dict], csv_path: str, json_path: str) -> None:
     print(f"\nSaved {len(rows)} sources:\n  CSV:  {show(csv_path)}\n  JSON: {show(json_path)}")
 
 
-def save_run_log(req: dict, plan: list[dict], rows: list[dict], args) -> None:
-    folder = runs_dir(req["country"])
+def save_run_log(req: dict, plan: list[dict], rows: list[dict], args,
+                 folder: Optional[Path] = None) -> None:
+    """args: the parsed command line, or a dict of the pipeline's parameters."""
+    folder = folder or runs_dir(req["country"])
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     path = folder / f"{stamp}_{req['category']}.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"request": req, "plan": plan, "unique_sources": len(rows),
-                   "args": vars(args)}, f, indent=2, ensure_ascii=False)
+                   "args": args if isinstance(args, dict) else vars(args)}, f, indent=2, ensure_ascii=False)
     print(f"  Run log: {show(path)}")
 
 
 # --------------------------------------------------------------------------- #
 # 11. Main
 # --------------------------------------------------------------------------- #
+
+def discover_sources(workspace: Workspace, sector: str, category: str, mode: str = "standard",
+                     seed_orgs: Optional[list[str]] = None, extra_queries: Optional[list[str]] = None,
+                     use_cache: bool = True, keep_existing: bool = True) -> list[dict]:
+    """Step 1 for the pipeline: search, then save the source list in the workspace.
+
+    keep_existing adds the new results to the workspace's earlier list instead of replacing
+    it, so expanding research never forgets a source (or its triage score and extraction,
+    which are matched by URL later). PDFs are not downloaded here: the pipeline downloads
+    only the sources triage picks, which saves time and disk.
+    Returns every source in the list, best first.
+    """
+    api_key = os.environ.get("SERPAPI_API_KEY") or os.environ.get("SERP_API_KEY")
+    if not api_key:
+        raise RuntimeError("SERPAPI_API_KEY is not set in backend/.env")
+    req = {"country": workspace.country, "sector": sector, "category": category, "research_mode": mode}
+    path = profile_path(workspace.country, sector)
+    profile = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    rows, plan = collect_sources(req, api_key, profile, seed_orgs or [], use_cache, extra_queries)
+
+    csv_path = workspace.sources_csv(category)
+    json_path = csv_path.with_suffix(".json")
+    if keep_existing and json_path.exists():
+        earlier = json.loads(json_path.read_text(encoding="utf-8"))
+        new_urls = {r["normalized_url"] for r in rows}
+        rows = [r for r in earlier if r.get("normalized_url") not in new_urls] + rows
+        rows.sort(key=lambda r: rank_key(r, category))
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    save_results(rows, str(csv_path), str(json_path))
+    save_run_log(req, plan, rows, {"seed_orgs": seed_orgs or [], "extra_queries": extra_queries or [],
+                                   "use_cache": use_cache}, folder=workspace.runs_dir)
+    return rows
+
 
 def main():
     load_env()
