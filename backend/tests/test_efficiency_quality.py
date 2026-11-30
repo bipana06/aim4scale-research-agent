@@ -220,3 +220,46 @@ def test_evaluate_matches_entities_and_compares_fields(tmp_path):
     assert report["fields"]["email"] == {"match": 0, "different": 0, "missing in auto": 1, "only in auto": 1}
     evaluate.write_report(evaluate.evaluate(auto, manual), tmp_path / "report.xlsx")
     assert (tmp_path / "report.xlsx").exists()
+
+
+def test_evaluate_handles_hand_written_sheets(tmp_path):
+    """Manual sheets: several entities per cell, notes on later lines, descriptive suffixes,
+    dates inside free text, and a prose sheet of "Name: description" items."""
+    auto = Workbook()
+    ws = auto.active
+    ws.title = "Organizations"
+    for row in [["Type", "Organization"], ["Research institute", "ILRI"], ["UN agency", "Food and Agricultural Organization"]]:
+        ws.append(row)
+    ws = auto.create_sheet("Projects")
+    for row in [["Category", "Project", "Start date", "Funders"],
+                ["Value chains", "Cambodia Inclusive Livestock Value Chains Project (CILVCP)", "2025-07-29 [1]", "World Bank\nGAFSP"]]:
+        ws.append(row)
+    ws = auto.create_sheet("Digital")
+    for row in [["Type", "Name"], ["App", "Chamka App"]]:
+        ws.append(row)
+    auto.save(tmp_path / "auto.xlsx")
+
+    manual = Workbook()
+    ws = manual.active
+    ws.title = "Organizations"
+    for row in [["Type", "Organization"], ["Research", "Alliance of Bioversity International and CIAT; ILRI (Asia)\nnotes here"],
+                ["UN", "FAO Cambodia"]]:
+        ws.append(row)
+    ws = manual.create_sheet("Projects")
+    for row in [["Category", "Project", "What is being Implemented", "Involved Organization/s"],
+                ["Livestock", "Inclusive Livestock Value Chains Project, World Bank", "Approved 2025, running to 2030", "World Bank"]]:
+        ws.append(row)
+    ws = manual.create_sheet("Digital")
+    ws.append(["Digital Advisory", "- Chamka App: helps farmers manage production.\n- Many farmers still rely on paper records kept by village animal health workers."])
+    manual.save(tmp_path / "manual.xlsx")
+
+    report = evaluate.evaluate(tmp_path / "auto.xlsx", tmp_path / "manual.xlsx")
+    orgs = report["Organizations"]
+    assert orgs["manual_count"] == 3 and orgs["matched_count"] == 2        # the cell listed two organizations
+    assert orgs["missed"] == ["Alliance of Bioversity International and CIAT"]
+    projects = report["Projects"]
+    assert projects["matched_count"] == 1
+    assert projects["mentions"]["start date"] == {"mentioned": 1, "not mentioned": 0}
+    assert projects["mentions"]["funders"] == {"mentioned": 1, "not mentioned": 1}   # GAFSP isn't in the manual row
+    digital = report["Digital"]
+    assert digital["narrative"] and digital["matched_count"] == 1 and digital["manual_count"] == 1
