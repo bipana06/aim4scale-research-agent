@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 Mode = Literal["quick", "standard", "comprehensive"]
 
@@ -12,6 +12,10 @@ Mode = Literal["quick", "standard", "comprehensive"]
 
 class NewResearch(BaseModel):
     """Start a research session (and, unless start is false, its first job)."""
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"country": "Cambodia", "sector": "Livestock", "categories": ["Organizations"], "target_entries": 10, "max_sources": 25, "download_pdfs": False, "seed_orgs": [], "instructions": "", "mode": "standard"}]})
+
 
     country: str = Field(min_length=1, examples=["Cambodia"])
     sector: str = Field("Livestock", min_length=1)
@@ -31,6 +35,10 @@ class FollowUp(BaseModel):
     """More research in an existing session. Earlier sources, extractions and edits are kept;
     only new sources are triaged and read, and existing entities are matched, not duplicated."""
 
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"additional_entries": 10, "instructions": "Focus on government agencies"}]})
+
+
     categories: Optional[list[str]] = Field(None, description="Default: the session's categories")
     additional_entries: int = Field(10, ge=1, le=500, description="How many more entries to look for")
     instructions: str = ""
@@ -45,6 +53,10 @@ class NewMessage(BaseModel):
     """A chat instruction. With start_research (default) it starts a follow-up job that uses
     the message as its focus and as a web search."""
 
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"content": "Find more government organizations", "additional_entries": 10}]})
+
+
     content: str = Field(min_length=1, examples=["Find more government organizations"])
     start_research: bool = True
     categories: Optional[list[str]] = None
@@ -53,10 +65,18 @@ class NewMessage(BaseModel):
 
 
 class CellUpdate(BaseModel):
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"values": {"Phone Number": "+855 12 345 678"}}]})
+
     values: dict[str, Any] = Field(description="Column name -> new value", examples=[{"Phone Number": "+855 12 345 678"}])
 
 
 class ColumnRef(BaseModel):
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"column": "Phone Number"}]})
+
     column: str
 
 
@@ -69,15 +89,27 @@ class EvidenceIn(BaseModel):
 
 
 class NewRecord(BaseModel):
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"values": {"Organization": "Example Cooperative", "Type": "Association or cooperative"}, "evidence": [{"source_url": "https://example.org/report.pdf", "supporting_text": "Example Cooperative supplies feed to smallholders.", "page": 3}]}]})
+
     values: dict[str, Any] = Field(examples=[{"Organization": "Example Cooperative", "Type": "Association or cooperative"}])
     evidence: list[EvidenceIn] = []
 
 
 class EvidenceAdd(BaseModel):
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"items": [{"source_url": "https://example.org/report.pdf", "supporting_text": "Quoted passage", "claim": "What it supports", "page": 3}]}]})
+
     items: list[EvidenceIn] = Field(min_length=1)
 
 
 class CleanupRequest(BaseModel):
+
+    # Swagger pre-fills request bodies from this; keep it valid.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"dry_run": True}]})
+
     days: Optional[int] = Field(None, ge=0, description="Default: DOCUMENT_RETENTION_DAYS (15)")
     dry_run: bool = False
 

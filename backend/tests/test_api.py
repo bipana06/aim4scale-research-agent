@@ -175,3 +175,16 @@ def test_documents_and_cleanup_keep_results(client, data_dir):
 
     docs = client.get(f"/api/sessions/{session['id']}/documents").json()
     assert docs == [{**docs[0], "url": "https://a.org", "status": "read", "title": "A"}]
+
+
+def test_docs_examples_are_valid_requests(client):
+    """/docs pre-fills request bodies from these examples; each must validate."""
+    from app import schemas
+    spec = client.get("/openapi.json").json()["components"]["schemas"]
+    for name in ("NewResearch", "FollowUp", "NewMessage", "CellUpdate", "ColumnRef", "NewRecord",
+                 "EvidenceAdd", "CleanupRequest"):
+        example = spec[name]["examples"][0]
+        model = getattr(schemas, name).model_validate(example)
+        if hasattr(model, "categories") and model.categories:
+            from common.paths import canonical_category
+            [canonical_category(c) for c in model.categories]
