@@ -34,8 +34,33 @@ def _safe(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text.strip()).strip("_")
 
 
+# Words kept lowercase inside a country name ("Bosnia and Herzegovina", "Republic of Korea").
+_LOWERCASE_WORDS = {"and", "of", "the", "da", "de", "du", "del", "la", "le"}
+
+
+def canonical_country(name: str) -> str:
+    """One spelling per country, however it was typed: "mongolia" and "MONGOLIA" ->
+    "Mongolia", "bosnia and herzegovina" -> "Bosnia and Herzegovina". A name typed with
+    deliberate capitals ("Viet Nam", "Côte d'Ivoire", "DR Congo") is kept as typed."""
+    name = " ".join(name.split())
+    if name != name.lower() and name != name.upper():
+        return name
+    words = name.lower().split(" ")
+    return " ".join(w if i and w in _LOWERCASE_WORDS else w[:1].upper() + w[1:] for i, w in enumerate(words))
+
+
 def country_dir(country: str) -> Path:
-    return COUNTRIES_DIR / _safe(country)
+    """The country's data folder. A folder created earlier under another capitalization
+    ("mongolia") is reused, so the same country never gets two folders (on Linux; macOS and
+    Windows folders ignore case anyway)."""
+    name = _safe(country)
+    if COUNTRIES_DIR.exists():
+        folders = [f.name for f in COUNTRIES_DIR.iterdir() if f.is_dir()]
+        if name not in folders:  # compare listed names, since macOS paths ignore case
+            same = [f for f in folders if f.lower() == name.lower()]
+            if same:
+                return COUNTRIES_DIR / same[0]
+    return COUNTRIES_DIR / name
 
 
 def profile_path(country: str, sector: str) -> Path:
@@ -106,10 +131,12 @@ class Workspace:
 
     @classmethod
     def for_country(cls, country: str) -> "Workspace":
+        country = canonical_country(country)  # the name prompts and file names use
         return cls(country, country_dir(country))
 
     @classmethod
     def for_session(cls, country: str, session_id: str) -> "Workspace":
+        country = canonical_country(country)
         return cls(country, country_dir(country) / "sessions" / _safe(session_id))
 
     @property

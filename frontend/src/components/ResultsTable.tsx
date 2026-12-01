@@ -208,6 +208,7 @@ function EvidenceList({ items, onAdd }: { items: Evidence[]; onAdd: (item: Evide
           <div className="quote-meta">
             {e.field && <span className="badge">{e.field}</span>}
             {e.found === false && <span className="badge badge-failed">quote not found in source</span>}
+            {e.match === "pieces" && <span className="badge" title={'The quote joins passages with "..."; each piece was found in the source'}>joined passages</span>}
             {e.mentions_entity === false && <span className="badge badge-pending">may not be about this entry</span>}
             {e.added_by === "user" && <span className="badge badge-new">added by you</span>}
             {e.origin === "registry" && <span className="badge badge-completed" title="Published record from a donor registry API, not a document quote">registry record</span>}

@@ -3,7 +3,8 @@
 Settings come from backend/.env via common.env.load_env(): GOOGLE_APPLICATION_CREDENTIALS
 (service-account key), GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION and GEMINI_MODEL.
 Optional: GEMINI_MAX_CONCURRENT_CALLS (default 6) caps how many Gemini requests this
-process has in flight at once, across every job, document and chunk.
+process has in flight at once, across every job, document and chunk; GEMINI_TIMEOUT_SECONDS
+(default 240) is the longest wait for one response.
 
 Every call goes through get_client(), which returns a TrackedClient: it waits for a free
 slot under that cap, makes the call and records the tokens used. Credentials stay on the
@@ -158,15 +159,39 @@ def structured_config(schema, thinking_budget: Optional[int] = None) -> types.Ge
                                        thinking_config=thinking)
 
 
+DEFAULT_TIMEOUT_SECONDS = 240  # a ~10k-token chunk with thinking normally answers in 0.5-2 min
+
+
+def request_timeout_seconds() -> int:
+    """GEMINI_TIMEOUT_SECONDS from the environment: longest wait for one Gemini response."""
+    try:
+        return max(30, int(os.environ.get("GEMINI_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)))
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+
+
+_client_lock = threading.Lock()
+
+
 def get_client():
+    """The shared, process-wide Gemini client (created once, thread-safe).
+
+    The lock matters: two threads creating a client at once would each build one, and the
+    one that loses is garbage-collected, which closes its HTTP connection while in use.
+    """
     global _client
-    if _client is None:
-        project = os.environ.get("GOOGLE_CLOUD_PROJECT")
-        location = gemini_location()
-        if not project:
-            raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set in backend/.env")
-        _client = TrackedClient(genai.Client(vertexai=True, project=project, location=location))
-    return _client
+    with _client_lock:
+        if _client is None:
+            project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+            location = gemini_location()
+            if not project:
+                raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set in backend/.env")
+            # Without a timeout, a request the service never answers blocks its document (and
+            # the job) forever. The read step retries a timed-out call once.
+            _client = TrackedClient(genai.Client(
+                vertexai=True, project=project, location=location,
+                http_options=types.HttpOptions(timeout=request_timeout_seconds() * 1000)))
+        return _client
 
 
 def _parse_json(text: str):

@@ -18,6 +18,9 @@ Where the tokens go, and how this keeps them down without weakening evidence:
       found for a category (counted with the merge step, which is free), or after
       `max_sources` new sources, whichever comes first.
     - A document that several categories want is read once, for all of them together.
+    - A category also stops when `stale_after` documents in a row add no new entity (the
+      remaining sources are unlikely to), and a document already being read is abandoned
+      between chunks once every category it was read for is done.
     - Triage (step 1.5) sees only titles and snippets, 40 per call.
     - Sources already extracted (in this session, or with the same prompt in another
       session of the same country) are not read again; profile and searches are cached.
@@ -38,7 +41,7 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.env import load_env
-from common.paths import CATEGORIES, Workspace, canonical_category, relative_to_country
+from common.paths import CATEGORIES, Workspace, canonical_category, canonical_country, relative_to_country
 from common.progress import Reporter, use_reporter
 
 import country_profile
@@ -92,6 +95,7 @@ class ResearchParams:
     mode: str = "standard"          # discovery breadth: quick | standard | comprehensive
     min_score: int = 2              # triage score needed to read a source
     workers: int = 3                # documents read at once (Gemini calls are also capped globally)
+    stale_after: int = 5            # stop a category after this many documents in a row add nothing new
     model: Optional[str] = None     # extraction model (default: GEMINI_MODEL)
     triage_model: Optional[str] = None  # default: GEMINI_TRIAGE_MODEL, else GEMINI_MODEL
     skip_discovery: bool = False    # reuse the workspace's source lists as they are
@@ -102,6 +106,7 @@ class ResearchParams:
     use_registries: bool = True     # Projects: also take projects from World Bank / IATI registries
 
     def __post_init__(self) -> None:
+        self.country = canonical_country(self.country)
         self.categories = [canonical_category(c) for c in self.categories]
         unknown = [c for c in self.categories if c not in CATEGORIES]
         if unknown or not self.categories:
@@ -114,13 +119,16 @@ class ResearchParams:
 def entity_counter(category: str) -> Callable[[list[dict]], int]:
     """How many distinct entities the step 2 results add up to, after merging.
 
-    Only entities found in the category's own sources count toward the target (a tool
-    merely named in a project document is too thin to stop the search for).
+    Only entities found in documents of the category's own list count toward the target:
+    - a tool merely named in a project document is too thin to stop the search for;
+    - registry projects (step 1.8) don't count either: they have no components, locations
+      or digital elements, which only documents give, so they must not stop the reading.
     """
     if category == "Organizations":
         return lambda results: len(merge_organizations.merge_organizations(results)[0])
     if category == "Projects":
-        return lambda results: len(merge_projects.merge_projects(results)[0])
+        return lambda results: len(merge_projects.merge_projects(
+            [r for r in results if r.get("document_kind") != project_registries.REGISTRY_KIND])[0])
     return lambda results: len(merge_digital.merge_digital(results)[0])
 
 
@@ -277,7 +285,8 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         target = targets[category] = params.targets.get(category, params.target_entries)
         runs.append(read_document.CategoryRun(
             EXTRACTORS[category], rows, workspace.extractions_file(category), limit=params.max_sources,
-            stop_when=lambda results, count=count, target=target: count(results) >= target))
+            stop_when=lambda results, count=count, target=target: count(results) >= target,
+            progress=count, stale_after=params.stale_after))
     all_results: dict = {}
     if runs:
         try:
@@ -291,7 +300,10 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         summary["categories"][category].update(entities=found, target=target,
                                                target_reached=found >= target)
         reporter.add("entities_extracted", found)
-        reporter.log(f"{category}: {found} entities found (target {target})"
+        registry = summary["categories"][category].get("registries")
+        extra = (f" (+ {sum(n for n in registry.values() if isinstance(n, int))} from project registries)"
+                 if registry else "")
+        reporter.log(f"{category}: {found} entities found in documents{extra} (target {target})"
                      + ("" if found >= target else " — target not reached; expand research to find more"))
 
     # Verification happens inside step 2 (every quote is checked against the document text

@@ -71,8 +71,13 @@ def name_keys(name: str) -> set[str]:
     return {k for k in keys if k}
 
 
-def group_entries(entries: list[dict]) -> list[list[dict]]:
-    """Group entries that share a name key (directly or through a chain of entries)."""
+def group_entries(entries: list[dict], keys=None) -> list[list[dict]]:
+    """Group entries that share a name key (directly or through a chain of entries).
+
+    keys(entry) -> set of keys; by default the organization name keys. Digital tools pass
+    their own (see merge_digital.tool_keys).
+    """
+    keys = keys or (lambda entry: name_keys(entry["organization_name"]))
     parent = list(range(len(entries)))
 
     def root(i: int) -> int:
@@ -83,7 +88,7 @@ def group_entries(entries: list[dict]) -> list[list[dict]]:
 
     owner: dict[str, int] = {}  # key -> first entry seen with it
     for i, entry in enumerate(entries):
-        for key in name_keys(entry["organization_name"]):
+        for key in keys(entry):
             if key in owner:
                 parent[root(i)] = root(owner[key])
             else:

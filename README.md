@@ -388,7 +388,12 @@ How reading is kept cheap without weakening evidence:
 How runs are kept fast:
 - Documents from all categories share one queue (best sources of each category first) and are
   read `workers` at a time; the chunks of a long document are sent in parallel. Once a category
-  reaches its target, it is dropped from the documents still waiting.
+  reaches its target, or 5 documents in a row (`stale_after`) add nothing new to it, it is
+  dropped from the documents still waiting, and a document being read only for finished
+  categories is abandoned before its next chunk. Registry projects don't count toward the
+  Projects target, so project documents are still read for their details.
+- Each Gemini call waits at most `GEMINI_TIMEOUT_SECONDS` (default 240) and is retried once;
+  a call that never answers can no longer stall a job.
 - Discovery runs its searches in parallel (`SERPAPI_MAX_CONCURRENT`) and merges them in plan
   order, so results are the same as running them one by one.
 - All Gemini calls in the process share one limit (`GEMINI_MAX_CONCURRENT_CALLS`), so parallel
@@ -402,7 +407,15 @@ How runs are kept fast:
 - Triage uses a flash-lite model; login-walled and listing pages (tags, categories, search
   results) are skipped without a call.
 - Every quote is marked `found` (in the document) and `mentions_entity` (the entity is named
-  in or near it); quotes that don't name it are listed under Needs review.
+  in or near it); quotes that don't name it are listed under Needs review. A quote that runs
+  across a page break, or joins verbatim passages with "...", counts as found (`match` says
+  how); a quote with any word changed does not.
+- Digital tools are matched ignoring plurals, generic words ("system", "platform"), version
+  marks ("MAHIS II") and the country's name or adjective. Generic technologies only mentioned in
+  project documents ("E-commerce platform") stay in the project's "Digital elements" column
+  instead of becoming rows of their own.
+- Country names get one spelling ("mongolia" -> "Mongolia"), and an existing folder under
+  another capitalization is reused.
 
 ## Evaluate against a manual research file
 

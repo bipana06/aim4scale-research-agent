@@ -354,6 +354,37 @@ def _name_patterns(names: list[str]) -> list[re.Pattern]:
 
 
 QUOTE_WINDOW_CHARS = 600  # how far around a quote to look for the entity's name
+ELLIPSIS = re.compile(r"\.{3,}|…")
+MIN_FRAGMENT_CHARS = 12    # shorter pieces of an elided quote ("the", "and FAO") prove nothing
+
+
+def _locate(quote: str, pages: list[dict], normalized: dict, first: Optional[int]) -> tuple[Optional[dict], str]:
+    """Find a normalized quote: (page it starts on, how it matched) or (None, "").
+
+    Tried in order: on one page (the cited page first); across a page break (end of one page
+    + start of the next); and for a quote the model shortened with "..." between passages,
+    every piece on its own (each piece must be verbatim; the page is the first piece's).
+    """
+    if not quote:
+        return None, ""
+    ordered = sorted(pages, key=lambda p: p["page"] != first)  # cited page first
+    hit = next((p for p in ordered if quote in normalized[id(p)]), None)
+    if hit:
+        return hit, "exact"
+    for page, following in zip(pages, pages[1:]):
+        if quote in normalized[id(page)] + normalized[id(following)]:
+            return page, "across pages"
+    return None, ""
+
+
+def _locate_elided(text: str, pages: list[dict], normalized: dict, first: Optional[int]) -> Optional[dict]:
+    """For "A ... B" quotes: the page of A if every substantial piece is in the document."""
+    pieces = [_normalize(piece) for piece in ELLIPSIS.split(text)]
+    pieces = [piece for piece in pieces if len(piece) >= MIN_FRAGMENT_CHARS]
+    if len(pieces) < 2:
+        return None
+    hits = [_locate(piece, pages, normalized, first)[0] for piece in pieces]
+    return hits[0] if all(hits) else None
 OWN_DOCUMENT_WORDS = re.compile(r"\b(the|this)\s+(project|programme|program|platform|system|app|application)\b")
 
 
@@ -362,7 +393,9 @@ def verify_evidence(record: dict, pages: list[dict], source_url: str, names: lis
     """Check every quote of one extracted record (a dict) against the document text.
 
     Each evidence item gets:
-      found            the quote is in the document (cited page searched first; page fixed)
+      found            the quote is in the document (cited page searched first; page fixed).
+                       A quote across a page break, or one joining verbatim passages with
+                       "...", counts; "match" says which ("exact", "across pages", "pieces").
       mentions_entity  the entity's name or acronym appears in or near the quote. A quote can
                        be real but about something else ("demand for meat is growing" cited
                        for a bank); those are flagged for review rather than dropped.
@@ -375,11 +408,13 @@ def verify_evidence(record: dict, pages: list[dict], source_url: str, names: lis
     not_found = unsupported = 0
     for item in record.get("evidence", []):
         item["source_url"] = source_url
-        quote = _normalize(item.get("supporting_text") or "")
-        cited = [p for p in pages if p["page"] == item.get("page")]
-        others = [p for p in pages if p["page"] != item.get("page")]
-        hit = next((p for p in cited + others if quote and quote in normalized[id(p)]), None)
+        text = item.get("supporting_text") or ""
+        hit, match = _locate(_normalize(text), pages, normalized, item.get("page"))
+        if hit is None and ELLIPSIS.search(text):
+            hit, match = _locate_elided(text, pages, normalized, item.get("page")), "pieces"
         item["found"] = hit is not None
+        if hit is not None:
+            item["match"] = match
         if hit is None:
             item["mentions_entity"] = None
             not_found += 1
@@ -528,7 +563,8 @@ Rules for every list:
   contact details or links.
 - For each populated field, include an evidence item with the claim, the exact supporting
   passage copied word for word, and its page number from the nearest [Page N] label before
-  it. For a webpage, use null for page.
+  it. For a webpage, use null for page. Copy one continuous passage: do not join separate
+  passages with "...", and do not change any word (e.g. singular/plural, spelling).
 - The passage must state the claim on its own. A heading, document title, page header, table
   label, or the entity's name by itself does not support a claim about what it does, its
   dates, status, financing, users or reach. If no passage states a fact, leave that field
@@ -582,6 +618,7 @@ LLM_ATTEMPTS = 4
 def _call_with_retry(call: Callable[[], Any], reporter: Optional[Reporter]) -> Any:
     """Run one Gemini call, retrying rate limits and server errors with backoff.
 
+    A call with no answer within the timeout (common.llm) is retried once.
     Waits grow exponentially (5s, 10s, 20s) with random jitter, so parallel calls that hit
     a rate limit together don't all retry at the same moment. Malformed output
     (ValidationError, empty answer) is retried once: it is usually a one-off. Other errors
@@ -598,6 +635,14 @@ def _call_with_retry(call: Callable[[], Any], reporter: Optional[Reporter]) -> A
             wait_seconds = 5 * 2 ** (attempt - 1) * random.uniform(0.75, 1.5)
             if reporter and error.code == 429:
                 reporter.add("llm_rate_limited")
+        except httpx.TimeoutException:
+            # No answer within GEMINI_TIMEOUT_SECONDS: try once more, then give up on this
+            # document (the run carries on) rather than wait indefinitely.
+            if reporter:
+                reporter.add("llm_timeouts")
+            if attempt >= 2:
+                raise
+            wait_seconds = 5
         except (ValidationError, ValueError):
             # Malformed or empty structured output: usually a one-off, so retry once.
             if attempt >= 2:
@@ -715,6 +760,12 @@ def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = N
 CHUNK_WORKERS = 4  # chunks of one long document sent at once (still under the global cap)
 
 
+class DocumentSkipped(Exception):
+    """Reading a document was abandoned because nothing needs it any more (every category
+    it was read for reached its target, or the user stopped the job). Not an error: the
+    document is not recorded, so a later run can still read it."""
+
+
 def _selected_pages(pages: list[dict], specs: Sequence[ExtractorSpec], sector: str,
                     extra_terms: Optional[list[str]]) -> list[dict]:
     """Pages worth sending for any of the categories, in document order."""
@@ -723,13 +774,17 @@ def _selected_pages(pages: list[dict], specs: Sequence[ExtractorSpec], sector: s
 
 
 def _ask_chunks(specs: Sequence[ExtractorSpec], client, model: str, requests: list[ChunkRequest],
-                reporter: Optional[Reporter]) -> list[dict]:
+                reporter: Optional[Reporter], abandon: Optional[Callable[[], bool]] = None) -> list[dict]:
     """Send every chunk (in parallel when there are several); answers in document order.
 
+    abandon() is checked before each chunk is sent: once it is True the remaining chunks are
+    not sent and DocumentSkipped is raised (chunks already in flight still finish).
     The worker threads inherit this thread's reporter and per-document token tally, so
     their usage is counted where it belongs.
     """
     def ask(request: ChunkRequest) -> dict:
+        if abandon and abandon():
+            raise DocumentSkipped("no longer needed")
         return _call_with_retry(lambda: ask_model(client, model, specs, request), reporter)
 
     if len(requests) == 1:
@@ -748,9 +803,10 @@ def _ask_chunks(specs: Sequence[ExtractorSpec], client, model: str, requests: li
 def extract_categories(specs: Sequence[ExtractorSpec], client, model: str, document: dict,
                        source_url: str, country: str, sector: str = "Livestock", snippet: str = "",
                        reporter: Optional[Reporter] = None,
-                       extra_terms: Optional[list[str]] = None) -> dict[str, dict]:
+                       extra_terms: Optional[list[str]] = None,
+                       abandon: Optional[Callable[[], bool]] = None) -> dict[str, dict]:
     """Extract every category in specs from a document that has already been read, in one
-    model call per chunk. Returns {category: result}."""
+    model call per chunk. Returns {category: result}. abandon: see _ask_chunks."""
     pages = document["pages"]
     selected = _selected_pages(pages, specs, sector, extra_terms)
     chunks = _chunks(selected)
@@ -760,7 +816,7 @@ def extract_categories(specs: Sequence[ExtractorSpec], client, model: str, docum
         raise ValueError("No readable text was extracted from this source.")
 
     requests = [ChunkRequest(country, sector, source_url, document["title"], snippet, text) for text in chunks]
-    answers = _ask_chunks(specs, client, model, requests, reporter)
+    answers = _ask_chunks(specs, client, model, requests, reporter, abandon)
 
     results = {}
     for spec in specs:
@@ -872,7 +928,9 @@ class CategoryRun:
 
     rows: its triaged source list, best first. output: its extractions file. limit: most new
     sources to read. stop_when(results): True once enough has been found (e.g. the target
-    number of entities). results and stopped are filled in while the run goes.
+    number of entities). progress(results): how many entities so far; with stale_after, the
+    category stops once that many newly read documents in a row add none (diminishing
+    returns). results, stopped and the counts are filled in while the run goes.
     """
 
     spec: ExtractorSpec
@@ -880,9 +938,13 @@ class CategoryRun:
     output: Path
     limit: Optional[int] = None
     stop_when: Optional[Callable[[list[dict]], bool]] = None
+    progress: Optional[Callable[[list[dict]], int]] = None
+    stale_after: Optional[int] = None
     results: list[dict] = dc_field(default_factory=list)
     todo: list[dict] = dc_field(default_factory=list)
     stopped: bool = False
+    best: int = 0     # most entities seen so far (progress)
+    stale: int = 0    # documents in a row that added none
 
     @property
     def category(self) -> str:
@@ -899,6 +961,7 @@ def _prepare(run: CategoryRun, reporter: Reporter) -> None:
     run.results = [r for r in existing if "error" not in r or r["source_url"] not in retry_urls]
     already = len(run.rows) - len(todo)
     run.todo = todo[:run.limit] if run.limit is not None else todo
+    run.best = run.progress(run.results) if run.progress else 0
     if run.stop_when and run.stop_when(run.results):
         run.stopped, run.todo = True, []
         reporter.log(f"{run.category}: target already reached by {already} extracted source(s); nothing to read")
@@ -1021,9 +1084,19 @@ def run_extractions(
             if not to_read:
                 return results
 
+            def abandon() -> bool:
+                return reporter.cancelled() or all(by_category[spec.category].stopped for spec in to_read)
+
             try:
                 extracted = extract_categories(to_read, client, model, document, url, workspace.country,
-                                               row_sector, snippet, reporter, extra_terms)
+                                               row_sector, snippet, reporter, extra_terms, abandon)
+            except DocumentSkipped:
+                with claim_lock:
+                    for spec in to_read:
+                        claimed[spec.category].pop(doc_hash, None)
+                for spec in to_read:
+                    results[spec.category] = {"source_url": url, "skipped": True}
+                return results
             except Exception as error:
                 with claim_lock:
                     for spec in to_read:
@@ -1048,6 +1121,12 @@ def run_extractions(
 
     def record(url: str, results: dict[str, dict]) -> None:
         """Store one document's results in each category's file and update the counters."""
+        if any(r.get("skipped") for r in results.values()):
+            reporter.add("documents_skipped")
+            reporter.log(f"  {url}\n    abandoned part-way: its categories no longer need it")
+            results = {c: r for c, r in results.items() if not r.get("skipped")}
+            if not results:
+                return
         succeeded = [r for r in results.values() if "error" not in r]
         if succeeded:
             reporter.add("documents_processed")
@@ -1067,6 +1146,17 @@ def run_extractions(
             if not run.stopped and run.stop_when and run.stop_when(run.results):
                 run.stopped = True
                 reporter.log(f"  {category}: target reached; its remaining sources will not be read.")
+            # Failures and duplicates weren't actually read, so they say nothing about returns.
+            if (not run.stopped and run.progress and run.stale_after
+                    and "error" not in result and not result.get("duplicate_of")):
+                found = run.progress(run.results)
+                run.stale = 0 if found > run.best else run.stale + 1
+                run.best = max(run.best, found)
+                if run.stale >= run.stale_after:
+                    run.stopped = True
+                    reporter.add("categories_stopped_early")
+                    reporter.log(f"  {category}: the last {run.stale} documents added nothing new "
+                                 f"({found} found); its remaining sources will not be read.")
 
     def next_document() -> Optional[tuple[str, dict[str, dict]]]:
         """The next queued document that a category still needs (stopped ones dropped)."""

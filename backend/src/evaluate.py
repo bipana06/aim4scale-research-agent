@@ -29,6 +29,7 @@ from openpyxl import Workbook, load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from merge_organizations import _normalize, name_keys
+from merge_digital import tool_keys
 from merge_projects import similar_names
 
 CATEGORIES = {
@@ -169,6 +170,10 @@ def _tokens(name: str) -> set[str]:
 
 def _pair_score(category: str, a: str, b: str) -> float:
     if name_keys(a) & name_keys(b):
+        return 1.0
+    # Digital tools: the merge step's own tool rules ("Chamka" = "Chamka App", "EWAR" =
+    # "EWAR system", plurals and version marks ignored).
+    if category == "Digital" and tool_keys(a) & tool_keys(b):
         return 1.0
     acronyms_a, acronyms_b = _acronyms(a), _acronyms(b)
     if acronyms_a & acronyms_b:

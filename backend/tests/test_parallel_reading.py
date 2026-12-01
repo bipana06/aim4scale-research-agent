@@ -120,3 +120,63 @@ def test_gemini_calls_in_flight_are_capped(monkeypatch):
         t.join()
     assert peak[0] == 2
     monkeypatch.setattr(llm, "_slots", None)
+
+
+def test_a_call_that_times_out_is_retried_once_then_fails_the_document(monkeypatch):
+    import httpx
+    monkeypatch.setattr(read_document.time, "sleep", lambda s: None)
+    calls = []
+
+    def hangs():
+        calls.append(1)
+        raise httpx.ReadTimeout("no answer")
+    reporter = QuietReporter()
+    try:
+        read_document._call_with_retry(hangs, reporter)
+    except httpx.TimeoutException:
+        pass
+    assert len(calls) == 2 and reporter.counters["llm_timeouts"] == 2
+
+
+def test_category_stops_when_documents_stop_adding_anything(data_dir, fake_gemini):
+    ws = Workspace.for_session("Testland", "s1")
+    names = {"d0": ["ORG: Org A | Org A vaccinates goats."]}
+    names.update({f"d{i}": [f"ORG: Org A | Org A also vaccinates goats in district {i}."] for i in range(1, 8)})
+    run = CategoryRun(read_document.SPEC, _rows(ws, names), ws.extractions_file("Organizations"),
+                      progress=lambda results: len({o["organization_name"] for r in results
+                                                    for o in r.get("organizations", [])}),
+                      stale_after=3)
+    reporter = QuietReporter()
+    run_extractions([run], ws, workers=1, reporter=reporter)
+    assert fake_gemini.calls == 4          # d0 found Org A; d1-d3 added nothing; d4-d7 never read
+    assert reporter.counters["categories_stopped_early"] == 1
+
+
+def test_document_is_abandoned_between_chunks_once_nothing_needs_it(data_dir, fake_gemini, monkeypatch):
+    monkeypatch.setattr(read_document, "MAX_CHARS_PER_CHUNK", 300)
+    monkeypatch.setattr(read_document, "CHUNK_WORKERS", 1)        # chunks one at a time
+    ws = Workspace.for_session("Testland", "s1")
+    filler = "\n".join(["Annual budget table and procurement notes."] * 5)
+    rows = _rows(ws, {"long": [f"ORG: Org {i} | Org {i} runs cattle clinics.\n{filler}" for i in range(6)]})
+    run = CategoryRun(read_document.SPEC, rows, ws.extractions_file("Organizations"))
+    original = fake_gemini.ask
+
+    def ask_then_stop(*args):
+        answer = original(*args)
+        run.stopped = True                 # e.g. another document just met the target
+        return answer
+    monkeypatch.setattr(read_document, "ask_model", ask_then_stop)
+    reporter = QuietReporter()
+    results = run_extractions([run], ws, reporter=reporter)
+    assert fake_gemini.calls == 1          # the other chunks were never sent
+    assert results["Organizations"] == [] and reporter.counters["documents_skipped"] == 1
+
+
+def test_registry_projects_do_not_count_toward_the_projects_target():
+    import pipeline
+    count = pipeline.entity_counter("Projects")
+    registry = {"source_url": "https://registry/1", "document_kind": "registry",
+                "projects": [{"project_name": "Dairy Project", "relevance": "direct", "evidence": []}]}
+    document = {"source_url": "https://example.org/a", "document_kind": "pdf",
+                "projects": [{"project_name": "Cattle Project", "relevance": "direct", "evidence": []}]}
+    assert count([registry, document]) == 1

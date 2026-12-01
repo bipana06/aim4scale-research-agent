@@ -74,6 +74,7 @@ export interface Evidence {
   mentions_entity?: boolean | null;
   added_by?: string;
   origin?: string;   // "registry" when the item cites a donor registry record
+  match?: string;    // how the quote was found: "exact", "across pages" or "pieces" (joined with "...")
 }
 
 export interface Row {

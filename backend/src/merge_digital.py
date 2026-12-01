@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Step 3 (digital): merge digital tools found across documents into one row per tool.
 
-Tools are matched by name and acronym ("LIS" and "Livestock Information System (LIS)"), the
-same way organizations are. Where documents disagree on the launch date or scale, every value
+Tools are matched by name and acronym ("LIS" and "Livestock Information System (LIS)"). Tool
+names vary more than organization names, so matching also ignores plurals ("Systems"),
+generic words ("EWAR system" = "EWAR"), version marks ("MAHIS II", "MAHIS-2" = "MAHIS") and
+the country's name or adjective ("Mongolian ... System" = "Mongolia ... System"); see
+tool_keys. Where documents disagree on the launch date or scale, every value
 is kept with its source and the tool is flagged in the Conflicts column. Status is shown with
 the date it refers to, latest first.
 
 Digital systems mentioned inside project documents (the digital_elements of
 extract_projects.py) are added too, marked "from project" with the project as the linked
-project. They usually carry only a name and a quote; --no-project-elements leaves them out.
+project. They usually carry only a name and a quote. A generic one ("E-commerce platform",
+"Blockchain network") that matches no tool from the Digital sources is left out of this sheet:
+it isn't a named, findable system, and it still shows in the project's "Digital elements"
+column. --no-project-elements leaves all of them out.
 
     in:  data/countries/<Country>/extractions/digital.json
          data/countries/<Country>/extractions/projects.json (if it exists)
@@ -23,13 +29,14 @@ Run from backend/ (or anywhere):
 import argparse
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import Workspace, extractions_dir, merged_dir, show
-from merge_organizations import _best_name, _distinct, _most_common, _normalize, group_entries
+from merge_organizations import _best_name, _distinct, _is_acronym, _most_common, _normalize, group_entries
 from merge_projects import _disagree, _field_values, cell, dates, sources_cell, status_cell  # shared
 
 CONFLICT_FIELDS = ["launch_date", "scale"]
@@ -89,6 +96,72 @@ def project_elements_from(data) -> list[dict]:
     return entries
 
 
+# ─── Recognizing the same tool ───────────────────────────────────────────────────────────
+
+# Words that describe what kind of thing a tool is rather than which tool it is.
+GENERIC_WORDS = {"system", "platform", "dashboard", "app", "application", "database", "module",
+                 "tool", "portal", "software", "network", "pilot", "service"}
+VERSION = re.compile(r"^(?:i{1,3}|iv|v\d*|\d{1,2}|phase|version)$")  # II, 2, v2, phase ...
+COUNTRY_PREFIX = 5  # "Mongolia"/"Mongolian", "Cambodia"/"Cambodian", "Tajikistan"/"Tajik"
+
+
+def _singular(word: str) -> str:
+    """systems -> system, resources -> resource; leaves "analysis", "access", "gis" alone."""
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "is", "us")):
+        return word[:-1]
+    return word
+
+
+def _core_words(text: str, country: Optional[str]) -> list[str]:
+    """The words that identify a tool: lowercase, singular, without version marks, the
+    country's name or adjective, or (unless nothing else is left) generic words."""
+    stem = (country or "").lower()[:COUNTRY_PREFIX]
+    words = [_singular(w) for w in re.findall(r"[a-z0-9]+", text.lower())]
+    words = [w for w in words if not VERSION.match(w) and not (len(stem) == COUNTRY_PREFIX and w.startswith(stem))]
+    specific = [w for w in words if w not in GENERIC_WORDS]
+    return specific or words
+
+
+def tool_keys(name: str, country: Optional[str] = None) -> set[str]:
+    """Every key a tool can be recognized by; two entries sharing a key are the same tool.
+
+    "Mongolia Animal Health Information System (MAHIS) / MAHIS II" gives
+    "animalhealthinformation" and "mahis"; "MAHIS dashboard" and "MAHIS-2" give "mahis";
+    "Laboratory Information Management Systems (LIMS)" gives "laboratoryinformationmanagement"
+    and "lims".
+    """
+    keys = set()
+    for part in re.split(r"\s+/\s+", name):  # "MAHIS / MAHIS II": either name identifies it
+        full = re.sub(r"\s*\(([^)]*)\)", "", part).strip()
+        full = re.sub(r"^the\s+", "", full, flags=re.I)
+        core = _core_words(full, country)
+        if core:
+            keys.add("".join(core))
+        for inside in re.findall(r"\(([^)]*)\)", part):  # "(LIMS)", "(MAHIS-2)"
+            acronym = re.sub(r"[-\s]*(?:\d+|[IVX]+)$", "", inside.strip())
+            if _is_acronym(acronym):
+                keys.add(_normalize(acronym))
+        # A leading acronym followed only by generic or version words: "EWAR system",
+        # "MAHIS II systems", "MAHIS dashboard".
+        first, _, rest = full.partition(" ")
+        rest_words = [_singular(w) for w in re.findall(r"[a-z0-9]+", rest.lower())]
+        if _is_acronym(first) and all(w in GENERIC_WORDS or VERSION.match(w) for w in rest_words):
+            keys.add(_normalize(re.sub(r"[-]?(?:\d+|[IVX]+)$", "", first)))
+    return {k for k in keys if k}
+
+
+# Acronyms of kinds of technology, not names of systems.
+TECH_ACRONYMS = {"ict", "sms", "gis", "gps", "iot", "ai", "it", "ivr", "ussd", "erp", "api", "qr", "rfid", "mis"}
+
+
+def is_named_tool(name: str) -> bool:
+    """True if a name identifies a particular system (its own acronym, such as "MFoS" or
+    "LIMS") rather than describing a kind of technology ("ICT platforms via SMS")."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9-]*", name)
+    return any((_is_acronym(t) or re.fullmatch(r"[A-Z][a-z]?[A-Z][A-Za-z]{0,6}", t))
+               and _normalize(t) not in TECH_ACRONYMS for t in tokens)
+
+
 # ─── Combining a group into one tool ─────────────────────────────────────────────────────
 
 
@@ -138,11 +211,17 @@ def merge_group(group: list[dict]) -> dict:
 # ─── Writing ─────────────────────────────────────────────────────────────────────────────
 
 
-def merge_tools(entries: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
-    """Tool entries (own sources and project elements) -> (tools, left_out). No files, no Gemini."""
-    # group_entries matches on organization_name; give it the tool name under that key.
-    groups = group_entries([{**e, "organization_name": e["name"]} for e in entries])
+def merge_tools(entries: list[dict], include_indirect: bool = False,
+                country: Optional[str] = None) -> tuple[list[dict], list[dict]]:
+    """Tool entries (own sources and project elements) -> (tools, left_out). No files, no Gemini.
+
+    country: lets "Mongolian X" and "Mongolia X" match (optional).
+    """
+    groups = group_entries(entries, keys=lambda entry: tool_keys(entry["name"], country))
     tools = [merge_group(g) for g in groups]
+    # A tool only mentioned in project documents, under generic names only, is not a findable
+    # system; it stays in the project's "Digital elements" column.
+    tools = [t for t in tools if t["origin"] == FROM_SOURCE or any(is_named_tool(n) for n in t["other_names"])]
     tools.sort(key=lambda t: (t["origin"] != FROM_SOURCE, -len(t["sources"]), t["name"].lower()))
     if include_indirect:
         return tools, []
@@ -151,9 +230,9 @@ def merge_tools(entries: list[dict], include_indirect: bool = False) -> tuple[li
 
 
 def merge_digital(digital_documents: list[dict], project_documents: Optional[list[dict]] = None,
-                  include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+                  include_indirect: bool = False, country: Optional[str] = None) -> tuple[list[dict], list[dict]]:
     entries = tools_from(digital_documents) + project_elements_from(project_documents or [])
-    return merge_tools(entries, include_indirect)
+    return merge_tools(entries, include_indirect, country)
 
 
 def run_merge(workspace: Workspace, include_indirect: bool = False,
@@ -163,7 +242,8 @@ def run_merge(workspace: Workspace, include_indirect: bool = False,
     def read(path: Path) -> list[dict]:
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     projects = read(workspace.extractions_file("Projects")) if project_elements else []
-    tools, left_out = merge_digital(read(workspace.extractions_file("Digital")), projects, include_indirect)
+    tools, left_out = merge_digital(read(workspace.extractions_file("Digital")), projects, include_indirect,
+                                    workspace.country)
     workspace.merged_json("Digital").parent.mkdir(parents=True, exist_ok=True)
     workspace.merged_json("Digital").write_text(json.dumps(tools, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     write_csv(tools, workspace.merged_csv("Digital"))
@@ -245,7 +325,7 @@ def main() -> None:
     if not entries:
         sys.exit("Nothing to merge: run extract_digital.py (or extract_projects.py) first.")
 
-    tools, indirect = merge_tools(entries, args.include_indirect)
+    tools, indirect = merge_tools(entries, args.include_indirect, args.country)
     if indirect:
         print(f"Left out {len(indirect)} indirectly related (use --include-indirect to keep): "
               + ", ".join(t["name"] for t in indirect))

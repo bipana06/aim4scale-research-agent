@@ -14,6 +14,8 @@ const COUNTERS: [string, string][] = [
   ["documents_duplicate", "Duplicates skipped"],
   ["documents_failed", "Failed"],
   ["documents_blocked", "Blocked by site"],
+  ["documents_skipped", "Abandoned (not needed)"],
+  ["llm_timeouts", "Gemini timeouts"],
   ["pdfs_downloaded", "PDFs downloaded"],
   ["entities_extracted", "Entities found"],
   ["quotes_not_found", "Quotes not found"],
