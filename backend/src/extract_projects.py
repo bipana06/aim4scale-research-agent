@@ -2,7 +2,8 @@
 """Step 2 (projects): read sources and extract livestock projects with Gemini.
 
 Same reading, page splitting, quote checking and save-as-you-go as read_document.py (whose
-functions it reuses); only the schema and prompt differ. Dates, status, financing and
+functions it reuses); only the schema and this category's prompt section differ. A document
+that other categories also want in the same run is read once for all of them. Dates, status, financing and
 activities are separate fields, each backed by its own quote, so they can be checked and
 compared across sources.
 
@@ -22,12 +23,9 @@ import sys
 from pathlib import Path
 from typing import Literal, Optional
 
-from google import genai
-
 from pydantic import BaseModel, ConfigDict, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
-from common.llm import structured_config
 from read_document import ExtractorSpec, _normalize, extract_source, extraction_cli  # shared step 2 engine
 
 # ─── What Gemini must return ─────────────────────────────────────────────────────────────
@@ -101,24 +99,22 @@ class DocumentProjects(BaseModel):
     projects: list[ProjectExtraction] = Field(default_factory=list)
 
 
-# ─── Asking Gemini ───────────────────────────────────────────────────────────────────────
+# ─── What Gemini is asked──────────────────────────────────────────────────────────────────
 
 
-def _extract_chunk(client: genai.Client, model: str, country: str, sector: str, source_url: str,
-                   title: Optional[str], snippet: str, text: str) -> DocumentProjects:
-    """Ask Gemini for every sector project in one chunk of text."""
+def _instructions(country: str, sector: str) -> str:
+    """What to extract for Projects (read_document.build_prompt adds the document and the
+    evidence rules shared by every category)."""
     s = sector.lower()
-    prompt = f"""Extract every {s} project or program in {country} described in the source text below.
-Return one entry per project. Include a project only if the text describes it (its purpose,
-funding, dates, status or activities); skip projects that are only named in passing. A regional
-or multi-country project counts if it covers {country}. If no project qualifies, return an
-empty projects list.
+    return f"""Extract every {s} project or program in {country} described in the document. Return
+one entry per project. Include a project only if the text describes it (its purpose, funding,
+dates, status or activities); skip projects that are only named in passing. A regional or
+multi-country project counts if it covers {country}.
 
 Set relevance to "direct" for a {s} project or one where {s} is a main component, and
 "indirect" for a broader project where {s} is a minor part.
 
-Only report information explicitly supported by the source text. Use null for unknown fields
-and empty lists when nothing is supported. Never invent a project ID.
+Never invent a project ID.
 
 Status, dates and financing:
 - status only as the text states it (e.g. "approved", "under implementation", "closed"); never
@@ -130,41 +126,11 @@ Status, dates and financing:
   financing_note (e.g. "IDA credit 15M + government 2M"). For a regional project, say whether
   the amount is the regional total or {country}'s share.
 
-Evidence rules:
-- For each populated field, include an evidence item naming that field, with the claim, the
-  exact supporting passage copied word for word, and its page number when the text has a
-  [Page N] label. For a webpage, use null for page.
+Evidence for projects:
+- Every evidence item names the project field it supports.
 - Data-sheet and table entries are valid evidence (e.g. "Project ID P180535",
   "Closing Date 30-Jun-2030"); quote the label and the value together.
-- The passage must state the claim. A document title or heading alone does not support a
-  claim about dates, status, financing or activities.
-- Each project's evidence must be about that project.
-- The source URL is supplied by the program; do not invent it.
-- The search-result snippet is only a hint and is not evidence.
-
-Country: {country}
-Sector: {sector}
-Document title: {title or "(no title)"}
-Source URL: {source_url}
-Search-result snippet (context only): {snippet or "(none)"}
-
-<document>
-{text}
-</document>
 """
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=structured_config(DocumentProjects),
-    )
-    if isinstance(response.parsed, DocumentProjects):
-        return response.parsed
-    if isinstance(response.parsed, dict):
-        return DocumentProjects.model_validate(response.parsed)
-    if response.text:
-        return DocumentProjects.model_validate_json(response.text)
-    finish = response.candidates[0].finish_reason if response.candidates else "no candidates"
-    raise ValueError(f"Gemini returned no structured extraction (finish reason: {finish}).")
 
 
 # ─── Combining the chunks of one document ────────────────────────────────────────────────
@@ -209,7 +175,7 @@ def _merge_chunks(extractions: list[DocumentProjects]) -> list[ProjectExtraction
     return list(merged.values())
 
 
-def extract_projects(client: genai.Client, model: str, source_url: str, country: str,
+def extract_projects(client, model: str, source_url: str, country: str,
                      sector: str = "Livestock", snippet: str = "", local_file: Optional[Path] = None) -> dict:
     """Read a source and extract every sector project in it, with checked evidence.
 
@@ -220,7 +186,7 @@ def extract_projects(client: genai.Client, model: str, source_url: str, country:
     return extract_source(SPEC, client, model, source_url, country, sector, snippet, local_file)
 
 
-SPEC = ExtractorSpec("Projects", "projects", DocumentProjects, _extract_chunk, _merge_chunks,
+SPEC = ExtractorSpec("Projects", "projects", DocumentProjects, _instructions, _merge_chunks,
                      name_fields=("project_name", "project_id"), self_reference=True)
 
 

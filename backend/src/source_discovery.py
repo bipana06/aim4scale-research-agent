@@ -32,7 +32,8 @@ import os
 import re
 import string
 import sys
-import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
@@ -47,7 +48,7 @@ from common.env import load_env
 from common.paths import (Workspace, downloads_dir, profile_path, relative_to_country, runs_dir, show,
                           sources_csv)
 
-from common.search import serpapi_search, STATS
+from common.search import max_concurrent_searches, serpapi_search, STATS
 
 # --------------------------------------------------------------------------- #
 # 1. Defaults
@@ -388,63 +389,80 @@ def collect_sources(req: dict, api_key: str, profile: dict, seed_orgs: list[str]
     seen: dict[str, dict] = {}
     raw_count = 0
 
-    with requests.Session() as session:
-        for i, step in enumerate(plan, 1):
-            print(f"[{i}/{len(plan)}] ({step['kind']}, {step['language']}) {step['query']}")
-            results = serpapi_search(step["query"], api_key, session,
-                                     max_results=step["results"],
-                                     language=step["language"], use_cache=use_cache)
-            raw_count += len(results)
+    # Run the searches in parallel (each is a network round trip of a second or more), then
+    # merge their results in plan order, so the outcome is the same as running them one by
+    # one. requests.Session is not guaranteed thread-safe, so each thread gets its own.
+    local = threading.local()
+    sessions: list[requests.Session] = []
+    sessions_lock = threading.Lock()
 
-            for result in results:
-                url = result.get("link", "")
-                if not is_valid_http_url(url):
-                    continue
-                normalized = normalize_url(url)
-                try:
-                    position = int(result.get("position"))
-                except (TypeError, ValueError):
-                    position = None
+    def search(step: dict) -> list[dict]:
+        if not hasattr(local, "session"):
+            local.session = requests.Session()
+            with sessions_lock:
+                sessions.append(local.session)
+        return serpapi_search(step["query"], api_key, local.session, max_results=step["results"],
+                              language=step["language"], use_cache=use_cache)
 
-                if normalized in seen:
-                    prev = seen[normalized]
-                    if step["query"] not in prev["queries_matched"]:
-                        prev["queries_matched"].append(step["query"])
-                    prev["query_match_count"] = len(prev["queries_matched"])
-                    if position is not None and (prev["search_position"] is None
-                                                 or position < prev["search_position"]):
-                        prev["search_position"] = position
-                    continue
+    try:
+        with ThreadPoolExecutor(max_workers=max_concurrent_searches(), thread_name_prefix="search") as pool:
+            all_results = list(pool.map(search, plan))  # map keeps plan order
+    finally:
+        for session in sessions:
+            session.close()
 
-                date, date_source = extract_date(result)
-                domain_type = classify_source(url, gov_domains)
-                seen[normalized] = {
-                    "title": (result.get("title") or "").strip(),
-                    "url": url,
-                    "normalized_url": normalized,
-                    "snippet": " ".join((result.get("snippet") or "").split())[:1000],
-                    "domain": urlparse(url).netloc.lower().removeprefix("www."),
-                    "domain_type": domain_type,
-                    "source_tier": source_tier(domain_type),
-                    "is_pdf": is_pdf(url),
-                    "content_type": "PDF (URL extension)" if is_pdf(url) else "Unknown",
-                    "search_position": position,
-                    "queries_matched": [step["query"]],
-                    "query_match_count": 1,
-                    "query_kind": step["kind"],
-                    "query_language": step["language"],
-                    "search_result_date": date if date_source == "search_result" else "",
-                    "date_inferred": date if date_source == "inferred_from_text" else "",
-                    "date_source": date_source,
-                    "country": req["country"],
-                    "sector": req["sector"],
-                    "category": req["category"],
-                    "discovery_status": "Discovered",
-                    "local_path": "",
-                    "retrieval_error": "",
-                    "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                }
-            time.sleep(0.3)
+    for i, (step, results) in enumerate(zip(plan, all_results), 1):
+        print(f"[{i}/{len(plan)}] ({step['kind']}, {step['language']}) {step['query']}: {len(results)} results")
+        raw_count += len(results)
+
+        for result in results:
+            url = result.get("link", "")
+            if not is_valid_http_url(url):
+                continue
+            normalized = normalize_url(url)
+            try:
+                position = int(result.get("position"))
+            except (TypeError, ValueError):
+                position = None
+
+            if normalized in seen:
+                prev = seen[normalized]
+                if step["query"] not in prev["queries_matched"]:
+                    prev["queries_matched"].append(step["query"])
+                prev["query_match_count"] = len(prev["queries_matched"])
+                if position is not None and (prev["search_position"] is None
+                                             or position < prev["search_position"]):
+                    prev["search_position"] = position
+                continue
+
+            date, date_source = extract_date(result)
+            domain_type = classify_source(url, gov_domains)
+            seen[normalized] = {
+                "title": (result.get("title") or "").strip(),
+                "url": url,
+                "normalized_url": normalized,
+                "snippet": " ".join((result.get("snippet") or "").split())[:1000],
+                "domain": urlparse(url).netloc.lower().removeprefix("www."),
+                "domain_type": domain_type,
+                "source_tier": source_tier(domain_type),
+                "is_pdf": is_pdf(url),
+                "content_type": "PDF (URL extension)" if is_pdf(url) else "Unknown",
+                "search_position": position,
+                "queries_matched": [step["query"]],
+                "query_match_count": 1,
+                "query_kind": step["kind"],
+                "query_language": step["language"],
+                "search_result_date": date if date_source == "search_result" else "",
+                "date_inferred": date if date_source == "inferred_from_text" else "",
+                "date_source": date_source,
+                "country": req["country"],
+                "sector": req["sector"],
+                "category": req["category"],
+                "discovery_status": "Discovered",
+                "local_path": "",
+                "retrieval_error": "",
+                "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
 
     rows = sorted(seen.values(), key=lambda r: rank_key(r, req["category"]))
     print(f"\nRaw results: {raw_count} | Unique URLs: {len(rows)} | "

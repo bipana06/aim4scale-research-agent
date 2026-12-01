@@ -1,10 +1,11 @@
 """Test setup: import paths, an isolated data folder, and a fake Gemini.
 
-No test calls SerpAPI or Gemini. FakeGemini stands in for a chunk extractor: it reads
-lines of the form "ORG: <name> | <sentence>" from the chunk text and returns them as
-organizations, each citing <sentence> as its evidence. That makes extraction results
-predictable while everything around the LLM call (reading, chunking, quote checking,
-caching, skipping, early stopping) runs for real.
+No test calls SerpAPI or Gemini. FakeGemini replaces read_document.ask_model, the one
+function that sends a chunk to the model. It reads lines of the form
+"ORG: <name> | <sentence>" (Organizations) and "PROJECT: <name> | <sentence>" (Projects)
+from the chunk text and returns them as records citing <sentence> as evidence. That makes
+extraction results predictable while everything around the LLM call (reading, chunking,
+combining categories, quote checking, caching, skipping, early stopping) runs for real.
 """
 
 import re
@@ -21,10 +22,8 @@ warnings.filterwarnings("ignore", category=FutureWarning)  # google libraries on
 
 import common.paths as paths  # noqa: E402
 import read_document  # noqa: E402
+from extract_projects import DocumentProjects, ProjectEvidence, ProjectExtraction  # noqa: E402
 from read_document import DocumentExtraction, Evidence, ExtractorSpec, OrganizationExtraction  # noqa: E402
-
-ORG_LINE = re.compile(r"ORG: (?P<name>[^|\n]+) \| (?P<quote>[^\n]+)")
-
 
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch):
@@ -38,38 +37,58 @@ class FakeGemini:
     def __init__(self, fail_urls=()):
         self.calls = 0
         self.urls: list[str] = []
+        self.categories: list[tuple] = []   # the categories asked for in each call
         self.fail_urls = set(fail_urls)
         self._lock = threading.Lock()
 
-    def extract_chunk(self, client, model, country, sector, source_url, title, snippet, text):
+    def ask(self, client, model, specs, request):
+        """Stands in for read_document.ask_model: {category: document schema}."""
         with self._lock:
             self.calls += 1
-            self.urls.append(source_url)
-        if source_url in self.fail_urls:
+            self.urls.append(request.source_url)
+            self.categories.append(tuple(spec.category for spec in specs))
+        if request.source_url in self.fail_urls:
             raise ValueError("simulated model failure")
-        organizations = []
-        for match in ORG_LINE.finditer(text):
-            quote = match["quote"].strip()
-            if quote.startswith("INVENTED"):
-                quote = "this sentence is not in the document"
-            organizations.append(OrganizationExtraction(
-                organization_name=match["name"].strip(),
-                organization_type="NGO",
-                relevance="direct",
-                activities=[quote],
-                evidence=[Evidence(claim=quote, page=99, supporting_text=quote)],
-            ))
-        return DocumentExtraction(organizations=organizations)
+        answers = {}
+        for spec in specs:
+            if spec.category == "Organizations":
+                answers[spec.category] = DocumentExtraction(organizations=[
+                    OrganizationExtraction(organization_name=name, organization_type="NGO", relevance="direct",
+                                           activities=[quote], evidence=[Evidence(claim=quote, page=99, supporting_text=quote)])
+                    for name, quote in _lines("ORG", request.text)])
+            elif spec.category == "Projects":
+                answers[spec.category] = DocumentProjects(projects=[
+                    ProjectExtraction(project_name=name, relevance="direct",
+                                      evidence=[ProjectEvidence(field="project_name", claim=quote, supporting_text=quote)])
+                    for name, quote in _lines("PROJECT", request.text)])
+            else:
+                answers[spec.category] = spec.schema()
+        return answers
 
     def spec(self) -> ExtractorSpec:
-        return ExtractorSpec("Organizations", "organizations", DocumentExtraction, self.extract_chunk,
-                             read_document._merge_extractions, read_document._clean_organization)
+        return read_document.SPEC
+
+
+def _lines(kind: str, text: str) -> list[tuple[str, str]]:
+    """(name, quote) for each "<KIND>: name | quote" line; an INVENTED quote is not in the text."""
+    found = []
+    for match in re.finditer(rf"{kind}: (?P<name>[^|\n]+) \| (?P<quote>[^\n]+)", text):
+        quote = match["quote"].strip()
+        found.append((match["name"].strip(), "this sentence is not in the document" if quote.startswith("INVENTED") else quote))
+    return found
 
 
 @pytest.fixture
 def fake_gemini(monkeypatch):
+    """The default fake; a test that wants another (e.g. one that fails) installs it with use_fake."""
+    fake = FakeGemini()
+    use_fake(monkeypatch, fake)
+    return fake
+
+
+def use_fake(monkeypatch, fake: FakeGemini) -> None:
     monkeypatch.setattr(read_document, "get_client", lambda: None)
-    return FakeGemini()
+    monkeypatch.setattr(read_document, "ask_model", fake.ask)
 
 
 def make_pdf(path: Path, pages: list[str]) -> Path:

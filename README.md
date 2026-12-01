@@ -74,6 +74,10 @@ to a model your Vertex project can use. Optional settings:
   a test on a 34-page project document a cap of 1024 saved 25% of tokens but found 20 instead of 27
   organizations, so only set it if the evaluation (below) shows quality holds.
 - `DOCUMENT_RETENTION_DAYS` (default 15): how long downloaded PDFs are kept.
+- `GEMINI_MAX_CONCURRENT_CALLS` (default 6): most Gemini requests in flight at once, across all
+  jobs, documents and chunks. Rate-limit responses (429) are retried with backoff; lower this if
+  runs log many of them.
+- `SERPAPI_MAX_CONCURRENT` (default 4): searches run at once during discovery (speed only).
 
 ## Run the app
 
@@ -359,7 +363,21 @@ How reading is kept cheap without weakening evidence:
 - Each document is fetched and parsed once per country (`cache/text/`, keyed by a hash of its
   text), whatever category or session reads it. The same document under another URL or file
   name is recognized by that hash and recorded as a duplicate, with no model call.
-- Extraction results are cached by content too, so another session reuses them.
+- A document that several categories want in the same run (e.g. a project report in both the
+  Projects and Digital lists) is read once: one call per chunk with one section of instructions
+  and one output list per category. The document comes first in the prompt and the
+  instructions last, as Google recommends for long inputs.
+- Extraction results are cached by content too (per category), so another session reuses them.
+
+How runs are kept fast:
+- Documents from all categories share one queue (best sources of each category first) and are
+  read `workers` at a time; the chunks of a long document are sent in parallel. Once a category
+  reaches its target, it is dropped from the documents still waiting.
+- Discovery runs its searches in parallel (`SERPAPI_MAX_CONCURRENT`) and merges them in plan
+  order, so results are the same as running them one by one.
+- All Gemini calls in the process share one limit (`GEMINI_MAX_CONCURRENT_CALLS`), so parallel
+  reading doesn't flood the API; rate-limit (429) and server errors are retried with
+  exponential backoff and jitter.
 - Long documents (over 60k characters): only pages with sector terms (plus category terms) and
   their neighbours, plus the first two pages, are sent; local-language terms from the profile
   count. Quotes are still checked against the whole document.

@@ -5,7 +5,7 @@ import json
 import read_document
 from common.paths import Workspace, canonical_category
 from common.progress import QuietReporter
-from conftest import FakeGemini, make_pdf
+from conftest import FakeGemini, make_pdf, use_fake
 from read_document import run_extraction
 
 
@@ -45,13 +45,15 @@ def test_quotes_are_checked_and_pages_corrected(data_dir, fake_gemini):
     assert bad["unmatched_evidence_count"] == 1        # quote not in the document is flagged, not dropped
 
 
-def test_rerun_skips_extracted_sources_and_retries_failures(data_dir, fake_gemini):
+def test_rerun_skips_extracted_sources_and_retries_failures(data_dir, fake_gemini, monkeypatch):
     ws = Workspace.for_session("Testland", "s1")
     rows = _sources(ws, {"a": ["ORG: A | A works on cattle."], "b": ["ORG: B | B works on pigs."]})
     flaky = FakeGemini(fail_urls={"https://example.org/b.pdf"})
+    use_fake(monkeypatch, flaky)
     first = run_extraction(flaky.spec(), ws, rows=rows, reporter=QuietReporter(), use_cache=False)
     assert sum("error" in r for r in first) == 1
 
+    use_fake(monkeypatch, fake_gemini)
     second = run_extraction(fake_gemini.spec(), ws, rows=rows, reporter=QuietReporter(), use_cache=False)
     assert fake_gemini.urls == ["https://example.org/b.pdf"]   # only the failed source is read again
     assert len(second) == 2 and not any("error" in r for r in second)
@@ -75,16 +77,14 @@ def test_cache_is_invalidated_when_the_prompt_changes(data_dir, fake_gemini):
     rows = _sources(ws, {"a": ["ORG: A | A works on cattle."]})
     run_extraction(fake_gemini.spec(), ws, rows=rows, reporter=QuietReporter())
 
-    other = FakeGemini()
-
-    def edited_prompt(*args):  # different source code -> different fingerprint
-        return other.extract_chunk(*args)
+    def edited_instructions(country, sector):  # different source code -> different fingerprint
+        return "Extract organizations (edited wording)."
 
     spec = read_document.ExtractorSpec("Organizations", "organizations", read_document.DocumentExtraction,
-                                       edited_prompt, read_document._merge_extractions)
+                                       edited_instructions, read_document._merge_extractions)
     assert spec.version != fake_gemini.spec().version
     run_extraction(spec, Workspace.for_session("Testland", "s2"), rows=rows, reporter=QuietReporter())
-    assert other.calls == 1
+    assert fake_gemini.calls == 2   # read again under the new prompt
 
 
 def test_stops_reading_once_target_reached(data_dir, fake_gemini):

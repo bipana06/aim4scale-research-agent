@@ -1,9 +1,19 @@
-"""Shared SerpAPI search with pagination and an on-disk cache."""
+"""Shared SerpAPI search with pagination and an on-disk cache.
+
+Safe to call from several threads at once (discovery runs its queries in parallel): the
+counters are updated under a lock and cache files are written atomically. The API key is
+only ever sent to SerpAPI; it is left out of cache keys and never logged.
+
+Optional setting: SERPAPI_MAX_CONCURRENT (default 4), the most searches discovery runs at
+once. It changes speed only; the number of searches (what SerpAPI bills) stays the same.
+"""
 
 import hashlib
 import json
 import os
 import sys
+import tempfile
+import threading
 import time
 
 import requests
@@ -12,6 +22,31 @@ from common.paths import CACHE_DIR
 SERPAPI_URL = "https://serpapi.com/search"
 SEARCH_CACHE = os.path.join(CACHE_DIR, "search")
 STATS = {"cache_hits": 0, "api_calls": 0}
+_stats_lock = threading.Lock()
+DEFAULT_MAX_CONCURRENT = 4
+
+
+def max_concurrent_searches() -> int:
+    """SERPAPI_MAX_CONCURRENT from the environment (at least 1)."""
+    try:
+        return max(1, int(os.environ.get("SERPAPI_MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT)))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT
+
+
+def _count(stat: str) -> None:
+    with _stats_lock:
+        STATS[stat] += 1
+
+
+def _write_atomic(path: str, data) -> None:
+    """Write JSON to a temporary file, then rename it into place, so a reader (or a second
+    thread running the same query) never sees a half-written cache file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 
 
 def _cache_path(params: dict) -> str:
@@ -24,13 +59,13 @@ def _search_page(params: dict, session: requests.Session,
                  retries: int, use_cache: bool):
     path = _cache_path(params)
     if use_cache and os.path.exists(path):
-        STATS["cache_hits"] += 1
+        _count("cache_hits")
         with open(path, encoding="utf-8") as f:
             return json.load(f)
 
     for attempt in range(1, retries + 1):
         try:
-            STATS["api_calls"] += 1
+            _count("api_calls")
             r = session.get(SERPAPI_URL, params=params, timeout=60)
             if r.status_code in (400, 401, 403):
                 r.raise_for_status()
@@ -52,9 +87,7 @@ def _search_page(params: dict, session: requests.Session,
                     return []
                 raise RuntimeError(data["error"])
             results = data.get("organic_results", [])
-            os.makedirs(SEARCH_CACHE, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(results, f)
+            _write_atomic(path, results)
             return results
         except requests.RequestException as error:
             if attempt == retries:

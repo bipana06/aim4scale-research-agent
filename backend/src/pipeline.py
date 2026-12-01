@@ -7,7 +7,7 @@ The steps are the existing scripts, called as functions:
     1 discover   source_discovery.discover_sources   (SerpAPI, cached)
     1.5 triage   source_triage.triage_sources        (Gemini scores title + snippet)
     - download   source_discovery.download_pdfs      (only PDFs triage picked, if asked)
-    2 extract    read_document.run_extraction        (Gemini reads documents, quotes checked)
+    2 extract    read_document.run_extractions       (Gemini reads documents, quotes checked)
     3 merge      merge_*.run_merge                   (one row per entity, no Gemini)
     4 export     export_sheets.export_workbook       (no Gemini)
 
@@ -16,6 +16,7 @@ Where the tokens go, and how this keeps them down without weakening evidence:
       reads triaged sources best first and stops once `target_entries` entities have been
       found for a category (counted with the merge step, which is free), or after
       `max_sources` new sources, whichever comes first.
+    - A document that several categories want is read once, for all of them together.
     - Triage (step 1.5) sees only titles and snippets, 40 per call.
     - Sources already extracted (in this session, or with the same prompt in another
       session of the same country) are not read again; profile and searches are cached.
@@ -86,7 +87,7 @@ class ResearchParams:
     extra_queries: list[str] = field(default_factory=list)
     mode: str = "standard"          # discovery breadth: quick | standard | comprehensive
     min_score: int = 2              # triage score needed to read a source
-    workers: int = 3                # documents read at once
+    workers: int = 3                # documents read at once (Gemini calls are also capped globally)
     model: Optional[str] = None     # extraction model (default: GEMINI_MODEL)
     triage_model: Optional[str] = None  # default: GEMINI_TRIAGE_MODEL, else GEMINI_MODEL
     skip_discovery: bool = False    # reuse the workspace's source lists as they are
@@ -235,26 +236,37 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
                     reporter.failure(row["url"], f"download failed: {row.get('retrieval_error')}")
             _save_local_paths(workspace, category, rows)
 
-    # 2. Extract, best sources first, stopping at the target.
+    # 2. Extract: all categories together, best sources first, each stopping at its target.
+    # A document in several categories' lists is read once for all of them (one model call
+    # per chunk), and documents of different categories are read in parallel.
     reporter.step("extract", STEPS[4][1])
+    if reporter.cancelled():
+        return summary
+    runs, counters, targets = [], {}, {}
     for category in cats:
-        if reporter.cancelled():
-            return summary
         if not workspace.source_list(category).exists():
             reporter.log(f"{category}: no source list; skipping")
             continue
-        count = entity_counter(category)
-        target = params.targets.get(category, params.target_entries)
         try:
-            results = read_document.run_extraction(
-                EXTRACTORS[category], workspace, sector=params.sector,
-                limit=params.max_sources, model=params.model, workers=params.workers,
-                stop_when=lambda results, count=count: count(results) >= target,
-                extra_terms=_local_terms(profile), reporter=reporter)
+            rows = read_document.read_csv_sources(workspace.source_list(category))
         except Exception as error:
             reporter.failure(f"{category} extraction", f"{type(error).__name__}: {error}")
             continue
-        found = count(results)
+        count = counters[category] = entity_counter(category)
+        target = targets[category] = params.targets.get(category, params.target_entries)
+        runs.append(read_document.CategoryRun(
+            EXTRACTORS[category], rows, workspace.extractions_file(category), limit=params.max_sources,
+            stop_when=lambda results, count=count, target=target: count(results) >= target))
+    all_results: dict = {}
+    if runs:
+        try:
+            all_results = read_document.run_extractions(
+                runs, workspace, sector=params.sector, model=params.model, workers=params.workers,
+                extra_terms=_local_terms(profile), reporter=reporter)
+        except Exception as error:
+            reporter.failure("extraction", f"{type(error).__name__}: {error}")
+    for category, results in all_results.items():
+        found, target = counters[category](results), targets[category]
         summary["categories"][category].update(entities=found, target=target,
                                                target_reached=found >= target)
         reporter.add("entities_extracted", found)

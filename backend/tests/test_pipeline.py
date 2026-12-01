@@ -119,7 +119,7 @@ def test_download_only_picks_pdfs_that_will_be_read(fakes, monkeypatch):
     downloaded = []
     monkeypatch.setattr(source_discovery, "download_pdfs",
                         lambda rows, folder, country, max_downloads=20: downloaded.extend(r["url"] for r in rows))
-    monkeypatch.setattr(pipeline.read_document, "run_extraction", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.read_document, "run_extractions", lambda *a, **k: {})
     params = pipeline.ResearchParams(country="Testland", download_pdfs=True)
     pipeline.run_research(params, ws, QuietReporter())
     assert downloaded == ["https://example.org/a.pdf"]
@@ -144,7 +144,7 @@ def test_bad_parameters_are_rejected():
 def test_login_walled_sources_are_never_scored_or_read(fakes, monkeypatch):
     fakes.search_names = ["a"]
     ws = Workspace.for_session("Testland", "s1")
-    monkeypatch.setattr(pipeline.read_document, "run_extraction", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.read_document, "run_extractions", lambda *a, **k: {})
     original = source_discovery.collect_sources
 
     def with_facebook(req, *a, **k):

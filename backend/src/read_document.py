@@ -20,27 +20,28 @@ import hashlib
 import inspect
 import json
 import os
+import random
 import re
 import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Sequence, Union
 
 import httpx
 import pymupdf
 from bs4 import BeautifulSoup
-from google import genai
 from google.genai import errors
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.env import gemini_model, load_env
-from common.llm import document_usage, get_client, structured_config
+from common.llm import current_document_usage, document_usage, get_client, structured_config
 from common.paths import Workspace, extractions_dir, resolve_local_path, show
-from common.progress import Reporter, use_reporter
+from common.progress import Reporter, current_reporter, use_reporter
 
 USER_AGENT = "aim4scale-research-agent/0.1"
 TIMEOUT_SECONDS = 60
@@ -212,7 +213,7 @@ def _chunks(pages: list[dict[str, Union[int, str, None]]]) -> list[str]:
         # that straddles a cut still appears whole in one of them. The loop always moves
         # forward, so it can't repeat a piece forever.
         size = MAX_CHARS_PER_CHUNK - len(page_label) - 1
-        step = size - CHUNK_OVERLAP_CHARS
+        step = size - min(CHUNK_OVERLAP_CHARS, size // 4)  # always positive, even for small sizes
         for start in range(0, len(text), step):
             piece = f"{page_label}\n{text[start:start + size]}"
             if current and current_size + len(piece) > MAX_CHARS_PER_CHUNK:
@@ -228,80 +229,39 @@ def _chunks(pages: list[dict[str, Union[int, str, None]]]) -> list[str]:
     return chunks
 
 
-def _extract_chunk(
-    client: genai.Client,
-    model: str,
-    country: str,
-    sector: str,
-    source_url: str,
-    title: Optional[str],
-    snippet: str,
-    text: str,
-) -> DocumentExtraction:
-    """Ask Gemini for every organization in one chunk of text that works on the sector."""
-    prompt = f"""Extract every organization in the source text below that works on {sector.lower()}
-in {country}: government ministries and departments, donors and development banks, UN agencies,
-NGOs, research institutes, private companies, and cooperatives. Return one entry per organization.
+def _instructions(country: str, sector: str) -> str:
+    """What to extract for Organizations. The document, its metadata and the evidence rules
+    every category shares are added by build_prompt()."""
+    s = sector.lower()
+    return f"""Extract every organization in the document that works on {s} in {country}:
+government ministries and departments, donors and development banks, UN agencies, NGOs,
+research institutes, private companies, and cooperatives. Return one entry per organization.
 
 Include an organization only if the text says something about its role or activities related to
-{sector.lower()} in {country}. Skip organizations that are only named in passing (for example in a
-logo strip, reference list, or list of attendees), and organizations whose work described here is
-unrelated to {sector.lower()}. If no organization qualifies, return an empty organizations list.
+{s} in {country}. Skip organizations that are only named in passing (for example in a logo
+strip, reference list, or list of attendees), and organizations whose work described here is
+unrelated to {s}.
 
-Set relevance to "direct" when the text shows the organization doing {sector.lower()} work itself,
-and "indirect" when it is only connected through broader work (for example a statistics office
-whose agriculture survey covers livestock, or a ministry that only oversees the body doing the work).
+Set relevance to "direct" when the text shows the organization doing {s} work itself, and
+"indirect" when it is only connected through broader work (for example a statistics office whose
+agriculture survey covers livestock, or a ministry that only oversees the body doing the work).
 
-Only report information explicitly supported by the source text. Use null for unknown scalar
-fields and an empty list when no activities are supported. Do not infer contact details.
+Use an empty activities list when no activities are supported. Do not infer contact details.
 
-Evidence rules:
-- For each populated fact, activity, or contact detail, include an evidence item with the claim,
-  the exact supporting passage copied word for word, and its page number when the text has a
-  [Page N] label. For a webpage, use null for page.
-- The passage must state the claim on its own. A heading, document title, page header, table
-  label, or the organization's name by itself does not support a claim about what the
-  organization does. If no passage states a fact, leave that field null instead of citing a
-  weak passage.
+Evidence for organizations:
 - Do not add evidence items whose only claim is the organization's name or that it is in {country}.
 - Exception for an organization's own reports: when the document is published by an
   organization about its own project or program (for example a World Bank project status
   report), that organization's role in the project is supported by what the document says
   about the project. Name the role in the claim (e.g. "The World Bank finances the project")
   and quote the passage that states the project's purpose, financing or activities.
-- Each organization's evidence must be about that organization.
-- The source URL is supplied by the program; do not invent it.
-- The search-result snippet is only a hint and is not evidence.
 
 Contact rules:
 - contact_details holds only the organization's general channels (e.g. info@ addresses,
   switchboard numbers, its website as a plain URL). One value per field.
 - Emails or phone numbers belonging to a named person go in contact_people with that person's
   name and title, even if the person works for the organization. Never put them in contact_details.
-
-Country: {country}
-Sector: {sector}
-Document title: {title or "(no title)"}
-Source URL: {source_url}
-Search-result snippet (context only): {snippet or "(none)"}
-
-<document>
-{text}
-</document>
 """
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=structured_config(DocumentExtraction),
-    )
-    if isinstance(response.parsed, DocumentExtraction):
-        return response.parsed
-    if isinstance(response.parsed, dict):
-        return DocumentExtraction.model_validate(response.parsed)
-    if response.text:
-        return DocumentExtraction.model_validate_json(response.text)
-    finish = response.candidates[0].finish_reason if response.candidates else "no candidates"
-    raise ValueError(f"Gemini returned no structured extraction (finish reason: {finish}).")
 
 
 def _normalize(text: str) -> str:
@@ -443,7 +403,7 @@ def _clean_organization(organization: OrganizationExtraction) -> None:
 
 
 def extract_document(
-    client: genai.Client,
+    client,
     model: str,
     source_url: str,
     country: str,
@@ -462,34 +422,55 @@ def extract_document(
 
 
 # ─── Shared extraction engine (Organizations, Projects and Digital all use it) ──────────
+#
+# How one document is read:
+#   1. Its text comes from the per-country text cache (fetched and parsed once).
+#   2. Every category that wants this document in the current run is read in the SAME
+#      model call: the prompt carries the document once, followed by one section of
+#      instructions per category, and the response has one list per category. Reading a
+#      report for Projects and Digital used to send the whole text twice.
+#   3. A long document is split into ~10k-token chunks that are sent in parallel (each chunk
+#      is its own request, so no chunk sits in the middle of a huge prompt).
+#   4. The chunks' answers are merged per category and every quote is checked against the
+#      full text (verify_evidence).
 
 
 @dataclass(frozen=True)
 class ExtractorSpec:
     """What differs between the three extractors; everything else is shared below.
 
+    category: "Organizations", "Projects" or "Digital".
     items_key: the list in each result holding the extracted records ("organizations",
-    "projects" or "tools"). extract_chunk asks Gemini about one chunk of text and returns
-    the document schema; merge_chunks folds the chunks of one document into one record per
-    entity; postprocess tidies a record after its quotes are checked. name_fields name the
-    entity (used to check that each quote is about it); self_reference allows "the Project"
-    to count as naming it.
+        "projects" or "tools"); also the name of that list in the model's response.
+    schema: the per-document Pydantic model, with a single list field named items_key.
+    instructions(country, sector): the category's section of the prompt (what to extract
+        and category-specific rules); build_prompt() adds the document and shared rules.
+    merge_chunks: folds the chunks of one document into one record per entity.
+    postprocess: tidies a record after the merge (optional).
+    name_fields: fields that name the entity (used to check each quote is about it).
+    self_reference: "the Project" counts as naming it (a project's own documents).
     """
 
     category: str
     items_key: str
     schema: type
-    extract_chunk: Callable[..., BaseModel]
+    instructions: Callable[[str, str], str]
     merge_chunks: Callable[[list], list]
     postprocess: Optional[Callable[[BaseModel], None]] = None
     name_fields: tuple = ("organization_name",)
     self_reference: bool = False
 
     @property
+    def item_type(self) -> Any:
+        """The type of the schema's list field, e.g. list[OrganizationExtraction]."""
+        return self.schema.model_fields[self.items_key].annotation
+
+    @property
     def version(self) -> str:
         """Fingerprint of the prompt, schema and reading settings. Changing any of them
-        changes it, so results produced under older settings are never reused."""
-        text = (inspect.getsource(self.extract_chunk) + inspect.getsource(self.merge_chunks)
+        changes it, so cached results produced under older settings are never reused."""
+        text = (inspect.getsource(self.instructions) + inspect.getsource(self.merge_chunks)
+                + inspect.getsource(build_prompt)
                 + json.dumps(self.schema.model_json_schema(), sort_keys=True)
                 + inspect.getsource(select_pages) + inspect.getsource(_chunks)
                 + f"{MAX_CHARS_PER_CHUNK}|{FILTER_MIN_CHARS}|{CATEGORY_TERMS}|{SECTOR_TERMS}")
@@ -497,17 +478,113 @@ class ExtractorSpec:
 
 
 SPEC = ExtractorSpec("Organizations", "organizations", DocumentExtraction,
-                     _extract_chunk, _merge_extractions, _clean_organization)
+                     _instructions, _merge_extractions, _clean_organization)
+
+
+@dataclass(frozen=True)
+class ChunkRequest:
+    """One piece of one document, plus what the prompt says about the document."""
+
+    country: str
+    sector: str
+    source_url: str
+    title: Optional[str]
+    snippet: str
+    text: str
+
+
+def build_prompt(specs: Sequence[ExtractorSpec], request: ChunkRequest) -> str:
+    """The prompt for one chunk, covering every category in specs.
+
+    The document comes first and the instructions last. Google's long-context guidance is
+    to put the question after the material; it also gives every category's request the
+    same opening, which Vertex AI can serve from its implicit prompt cache.
+    """
+    sections = "\n\n".join(
+        f'## {spec.category} (output list "{spec.items_key}")\n{spec.instructions(request.country, request.sector).strip()}'
+        for spec in specs)
+    lists = ", ".join(f'"{spec.items_key}"' for spec in specs)
+    return f"""<document>
+{request.text}
+</document>
+
+The text above is a source document, or one part of a long one. A [Page N] label marks the
+start of each PDF page; [Webpage] marks webpage text.
+
+Country: {request.country}
+Sector: {request.sector}
+Document title: {request.title or "(no title)"}
+Source URL: {request.source_url}
+Search-result snippet (context only): {request.snippet or "(none)"}
+
+Fill each output list ({lists}) following its section below. The lists are independent: fill
+each one from the whole document, and return an empty list when nothing qualifies for it. The
+same organization or project may appear in more than one list when it fits each.
+
+Rules for every list:
+- Only report information explicitly supported by the document text. Use null for unknown
+  fields and empty lists when nothing is supported. Never invent names, IDs, dates, amounts,
+  contact details or links.
+- For each populated field, include an evidence item with the claim, the exact supporting
+  passage copied word for word, and its page number from the nearest [Page N] label before
+  it. For a webpage, use null for page.
+- The passage must state the claim on its own. A heading, document title, page header, table
+  label, or the entity's name by itself does not support a claim about what it does, its
+  dates, status, financing, users or reach. If no passage states a fact, leave that field
+  empty instead of citing a weak passage.
+- Each entity's evidence must be about that entity.
+- The source URL is supplied by the program; do not invent it.
+- The search-result snippet is only a hint and is not evidence.
+
+{sections}
+"""
+
+
+@lru_cache(maxsize=None)
+def combined_schema(specs: tuple) -> type:
+    """A response model with one list per category in specs, e.g. {"projects": [...],
+    "tools": [...]}. Built once per combination of categories."""
+    fields = {spec.items_key: (spec.item_type, Field(default_factory=list)) for spec in specs}
+    name = "Extraction" + "".join(spec.category for spec in specs)
+    return create_model(name, __config__=ConfigDict(extra="forbid"), **fields)
+
+
+def _parse(response, schema: type) -> BaseModel:
+    """The structured answer of a Gemini response, validated against schema."""
+    if isinstance(response.parsed, schema):
+        return response.parsed
+    if isinstance(response.parsed, dict):
+        return schema.model_validate(response.parsed)
+    if response.text:
+        return schema.model_validate_json(response.text)
+    finish = response.candidates[0].finish_reason if response.candidates else "no candidates"
+    raise ValueError(f"Gemini returned no structured extraction (finish reason: {finish}).")
+
+
+def ask_model(client, model: str, specs: Sequence[ExtractorSpec], request: ChunkRequest) -> dict:
+    """One Gemini call for one chunk; returns {category: that category's document schema}.
+
+    (Tests replace this function with a fake, so nothing else here calls Gemini.)
+    """
+    schema = combined_schema(tuple(specs))
+    response = client.models.generate_content(
+        model=model, contents=build_prompt(specs, request), config=structured_config(schema))
+    answer = _parse(response, schema)
+    return {spec.category: spec.schema(**{spec.items_key: getattr(answer, spec.items_key)})
+            for spec in specs}
+
 
 RETRY_CODES = {429, 500, 502, 503, 504}  # rate limits and transient server errors
 LLM_ATTEMPTS = 4
 
 
-def _call_with_retry(call: Callable[[], BaseModel], reporter: Optional[Reporter]) -> BaseModel:
+def _call_with_retry(call: Callable[[], Any], reporter: Optional[Reporter]) -> Any:
     """Run one Gemini call, retrying rate limits and server errors with backoff.
 
-    Malformed output (ValidationError) is retried once: it is usually a one-off. Other
-    errors (bad request, permission) fail at once, since retrying would only cost money.
+    Waits grow exponentially (5s, 10s, 20s) with random jitter, so parallel calls that hit
+    a rate limit together don't all retry at the same moment. Malformed output
+    (ValidationError, empty answer) is retried once: it is usually a one-off. Other errors
+    (bad request, permission) fail at once, since retrying would only cost money.
     """
     for attempt in range(1, LLM_ATTEMPTS + 1):
         if reporter:
@@ -517,14 +594,16 @@ def _call_with_retry(call: Callable[[], BaseModel], reporter: Optional[Reporter]
         except errors.APIError as error:
             if error.code not in RETRY_CODES or attempt == LLM_ATTEMPTS:
                 raise
-            wait_seconds = 5 * 2 ** (attempt - 1)
+            wait_seconds = 5 * 2 ** (attempt - 1) * random.uniform(0.75, 1.5)
+            if reporter and error.code == 429:
+                reporter.add("llm_rate_limited")
         except (ValidationError, ValueError):
             # Malformed or empty structured output: usually a one-off, so retry once.
             if attempt >= 2:
                 raise
             wait_seconds = 1
         if reporter:
-            reporter.log(f"  Gemini call failed (attempt {attempt}); retrying in {wait_seconds}s")
+            reporter.log(f"  Gemini call failed (attempt {attempt}); retrying in {wait_seconds:.0f}s")
         time.sleep(wait_seconds)
     raise AssertionError("unreachable")
 
@@ -615,46 +694,87 @@ def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = N
     return document
 
 
-def extract_from_document(spec: ExtractorSpec, client, model: str, document: dict, source_url: str,
-                          country: str, sector: str = "Livestock", snippet: str = "",
-                          reporter: Optional[Reporter] = None, extra_terms: Optional[list[str]] = None) -> dict:
-    """Extract every record of spec's kind from a document that has already been read."""
+CHUNK_WORKERS = 4  # chunks of one long document sent at once (still under the global cap)
+
+
+def _selected_pages(pages: list[dict], specs: Sequence[ExtractorSpec], sector: str,
+                    extra_terms: Optional[list[str]]) -> list[dict]:
+    """Pages worth sending for any of the categories, in document order."""
+    keep = {id(page) for spec in specs for page in select_pages(pages, spec.category, sector, extra_terms)}
+    return [page for page in pages if id(page) in keep]
+
+
+def _ask_chunks(specs: Sequence[ExtractorSpec], client, model: str, requests: list[ChunkRequest],
+                reporter: Optional[Reporter]) -> list[dict]:
+    """Send every chunk (in parallel when there are several); answers in document order.
+
+    The worker threads inherit this thread's reporter and per-document token tally, so
+    their usage is counted where it belongs.
+    """
+    def ask(request: ChunkRequest) -> dict:
+        return _call_with_retry(lambda: ask_model(client, model, specs, request), reporter)
+
+    if len(requests) == 1:
+        return [ask(requests[0])]
+    job_reporter, usage = current_reporter(), current_document_usage()
+
+    def ask_in_context(request: ChunkRequest) -> dict:
+        with use_reporter(job_reporter), document_usage(usage):
+            return ask(request)
+
+    with ThreadPoolExecutor(max_workers=min(CHUNK_WORKERS, len(requests)),
+                            thread_name_prefix="chunk") as pool:
+        return list(pool.map(ask_in_context, requests))  # map keeps the input order
+
+
+def extract_categories(specs: Sequence[ExtractorSpec], client, model: str, document: dict,
+                       source_url: str, country: str, sector: str = "Livestock", snippet: str = "",
+                       reporter: Optional[Reporter] = None,
+                       extra_terms: Optional[list[str]] = None) -> dict[str, dict]:
+    """Extract every category in specs from a document that has already been read, in one
+    model call per chunk. Returns {category: result}."""
     pages = document["pages"]
-    selected = select_pages(pages, spec.category, sector, extra_terms)
+    selected = _selected_pages(pages, specs, sector, extra_terms)
     chunks = _chunks(selected)
     if not chunks:
         if document["kind"] == "pdf" and pages:
             raise ValueError(f"No text layer in this {len(pages)}-page PDF; it is probably scanned and needs OCR.")
         raise ValueError("No readable text was extracted from this source.")
 
-    extractions = [
-        _call_with_retry(
-            lambda text=text: spec.extract_chunk(client, model, country, sector, source_url,
-                                                 document["title"], snippet, text),
-            reporter,
-        )
-        for text in chunks
-    ]
-    records = []
-    for record in spec.merge_chunks(extractions):
-        if spec.postprocess:
-            spec.postprocess(record)
-        data = record.model_dump()
-        names = [data.get(field) for field in spec.name_fields if data.get(field)]
-        not_found, unsupported = verify_evidence(data, pages, source_url, names, spec.self_reference)
-        records.append({**data, "unmatched_evidence_count": not_found, "unsupported_evidence_count": unsupported})
+    requests = [ChunkRequest(country, sector, source_url, document["title"], snippet, text) for text in chunks]
+    answers = _ask_chunks(specs, client, model, requests, reporter)
 
-    return {
-        "source_url": source_url,
-        "document_title": document["title"],
-        "document_kind": document["kind"],
-        "content_hash": document.get("content_hash"),
-        "pages_total": len(pages),
-        "pages_sent": len(selected),
-        "chunks": len(chunks),
-        spec.items_key: records,
-        "unmatched_evidence_count": sum(r["unmatched_evidence_count"] for r in records),
-    }
+    results = {}
+    for spec in specs:
+        records = []
+        for record in spec.merge_chunks([answer[spec.category] for answer in answers]):
+            if spec.postprocess:
+                spec.postprocess(record)
+            data = record.model_dump()
+            names = [data.get(name) for name in spec.name_fields if data.get(name)]
+            not_found, unsupported = verify_evidence(data, pages, source_url, names, spec.self_reference)
+            records.append({**data, "unmatched_evidence_count": not_found,
+                            "unsupported_evidence_count": unsupported})
+        results[spec.category] = {
+            "source_url": source_url,
+            "document_title": document["title"],
+            "document_kind": document["kind"],
+            "content_hash": document.get("content_hash"),
+            "pages_total": len(pages),
+            "pages_sent": len(selected),
+            "chunks": len(chunks),
+            spec.items_key: records,
+            "unmatched_evidence_count": sum(r["unmatched_evidence_count"] for r in records),
+        }
+    return results
+
+
+def extract_from_document(spec: ExtractorSpec, client, model: str, document: dict, source_url: str,
+                          country: str, sector: str = "Livestock", snippet: str = "",
+                          reporter: Optional[Reporter] = None, extra_terms: Optional[list[str]] = None) -> dict:
+    """extract_categories() for a single category."""
+    return extract_categories([spec], client, model, document, source_url, country, sector, snippet,
+                              reporter, extra_terms)[spec.category]
 
 
 def extract_source(spec: ExtractorSpec, client, model: str, source_url: str, country: str,
@@ -722,9 +842,228 @@ def _summary(spec: ExtractorSpec, result: dict) -> str:
     evidence = sum(len(r.get("evidence", [])) for r in records)
     usage = result.get("llm_usage") or {}
     pages = f"pages {result['pages_sent']}/{result['pages_total']}; " if result.get("pages_total") else ""
-    tokens = f"; tokens {usage.get('tokens_total', 0):,}" if usage else ""
+    shared = f" (one read with {' + '.join(result['read_with'])})" if result.get("read_with") else ""
+    tokens = f"; tokens {usage.get('tokens_total', 0):,}{shared}" if usage else ""
     return (f"{len(records)} {spec.items_key} ({direct} direct); {pages}evidence: {evidence}; "
             f"quotes not found: {result['unmatched_evidence_count']}{tokens}")
+
+
+@dataclass
+class CategoryRun:
+    """One category's share of a step 2 run.
+
+    rows: its triaged source list, best first. output: its extractions file. limit: most new
+    sources to read. stop_when(results): True once enough has been found (e.g. the target
+    number of entities). results and stopped are filled in while the run goes.
+    """
+
+    spec: ExtractorSpec
+    rows: list[dict]
+    output: Path
+    limit: Optional[int] = None
+    stop_when: Optional[Callable[[list[dict]], bool]] = None
+    results: list[dict] = dc_field(default_factory=list)
+    todo: list[dict] = dc_field(default_factory=list)
+    stopped: bool = False
+
+    @property
+    def category(self) -> str:
+        return self.spec.category
+
+
+def _prepare(run: CategoryRun, reporter: Reporter) -> None:
+    """Load the category's earlier results and decide which sources it still needs."""
+    existing = load_results(run.output)
+    done = {r["source_url"] for r in existing if "error" not in r}
+    todo = [row for row in run.rows if row["url"].strip() not in done]
+    retry_urls = {row["url"].strip() for row in todo}
+    # Keep every earlier success, and earlier failures that are not being retried now.
+    run.results = [r for r in existing if "error" not in r or r["source_url"] not in retry_urls]
+    already = len(run.rows) - len(todo)
+    run.todo = todo[:run.limit] if run.limit is not None else todo
+    if run.stop_when and run.stop_when(run.results):
+        run.stopped, run.todo = True, []
+        reporter.log(f"{run.category}: target already reached by {already} extracted source(s); nothing to read")
+        return
+    reporter.log(f"{run.category}: {len(run.todo)} source(s) to read"
+                 + (f", {already} already extracted" if already else ""))
+
+
+def _document_queue(runs: list[CategoryRun]) -> list[tuple[str, dict[str, dict]]]:
+    """Every document to read, as (url, {category: source row}), best first.
+
+    The categories' lists are interleaved by rank (1st of each, then 2nd of each, ...), so
+    each category gets its best sources early, and a URL that several categories want
+    appears once, carrying all of them.
+    """
+    queue: dict[str, dict[str, dict]] = {}
+    for rank in range(max((len(run.todo) for run in runs), default=0)):
+        for run in runs:
+            if rank < len(run.todo):
+                row = run.todo[rank]
+                queue.setdefault(row["url"].strip(), {})[run.category] = row
+    return list(queue.items())
+
+
+def run_extractions(
+    runs: list[CategoryRun],
+    workspace: Workspace,
+    *,
+    sector: Optional[str] = None,
+    model: Optional[str] = None,
+    workers: int = 3,
+    use_cache: bool = True,
+    extra_terms: Optional[list[str]] = None,
+    reporter: Optional[Reporter] = None,
+) -> dict[str, list[dict]]:
+    """Step 2 for several categories at once. Returns {category: every result in its file}.
+
+    Each document is fetched once and read once for all the categories that want it.
+    Token-saving rules, none of which weakens the evidence checks:
+    - Each document is fetched and parsed once per country (text cache by content hash).
+    - Sources a category already extracted in this workspace are skipped; failed ones are
+      retried.
+    - A document whose content a category already read under another URL is recorded as a
+      duplicate of it, with no model call.
+    - A category result another session of the country produced with the same prompt,
+      model, sector and settings is copied from the extraction cache (keyed by content).
+    - Long documents: only the relevant pages are sent (select_pages).
+    - limit caps each category's new sources; once a category's stop_when is met, it is
+      dropped from the documents still waiting (a document nobody needs is not read).
+    Up to `workers` documents are read at once; the chunks of a long one are also sent in
+    parallel; common.llm caps the total number of Gemini calls in flight. Results are saved
+    after every document.
+    """
+    reporter = reporter or Reporter()
+    model = model or gemini_model()
+    by_category = {run.category: run for run in runs}
+    for run in runs:
+        _prepare(run, reporter)
+    queue = _document_queue(runs)
+    if not queue:
+        return {run.category: run.results for run in runs}
+    shared = sum(1 for _, wanted in queue if len(wanted) > 1)
+    if shared:
+        reporter.log(f"{shared} document(s) are wanted by more than one category; each is read once for all of them")
+
+    client = get_client()  # created once here, then shared by the worker threads
+    versions = {run.category: run.spec.version for run in runs}  # reads source code: once per run
+    claim_lock = threading.Lock()
+    # Per category: content hash -> URL holding it, so the same content is only read once.
+    claimed = {run.category: {r["content_hash"]: r["source_url"] for r in run.results
+                              if r.get("content_hash") and "error" not in r} for run in runs}
+
+    def work(url: str, wanted: dict[str, dict]) -> dict[str, dict]:
+        """Read one document for the categories in wanted; never raises."""
+        first_row = next(iter(wanted.values()))
+        row_sector = sector or first_row.get("sector", "").strip() or "Livestock"
+        snippet = next((r.get("snippet", "").strip() for r in wanted.values() if r.get("snippet", "").strip()), "")
+        with use_reporter(reporter), document_usage() as usage:
+            try:
+                local_file = next((resolve_local_path(workspace.country, r.get("local_path", "").strip())
+                                   for r in wanted.values() if r.get("local_path", "").strip()), None)
+                document = load_document(workspace, url, local_file, use_cache)
+            except Exception as error:  # one bad document must never stop the run
+                return {category: {"source_url": url, "error": f"{type(error).__name__}: {error}"}
+                        for category in wanted}
+            doc_hash = document["content_hash"]
+
+            results: dict[str, dict] = {}
+            to_read: list[ExtractorSpec] = []
+            for category in wanted:
+                spec = by_category[category].spec
+                with claim_lock:
+                    first = claimed[category].setdefault(doc_hash, url)
+                if first != url:
+                    reporter.add("documents_duplicate")
+                    results[category] = {"source_url": url, "duplicate_of": first,
+                                         "document_title": document["title"], "document_kind": document["kind"],
+                                         "content_hash": doc_hash, spec.items_key: [], "unmatched_evidence_count": 0}
+                    continue
+                cache = _cache_file(spec, versions[category], workspace, model, row_sector, doc_hash)
+                if use_cache and cache.exists():
+                    reporter.add("documents_cached")
+                    results[category] = _with_url(json.loads(cache.read_text(encoding="utf-8")), url)
+                    continue
+                to_read.append(spec)
+            if not to_read:
+                return results
+
+            try:
+                extracted = extract_categories(to_read, client, model, document, url, workspace.country,
+                                               row_sector, snippet, reporter, extra_terms)
+            except Exception as error:
+                with claim_lock:
+                    for spec in to_read:
+                        claimed[spec.category].pop(doc_hash, None)  # let another URL with this content try
+                for spec in to_read:
+                    results[spec.category] = {"source_url": url, "content_hash": doc_hash,
+                                              "error": f"{type(error).__name__}: {error}"}
+                return results
+
+            read_together = [spec.category for spec in to_read]
+            for spec in to_read:
+                result = extracted[spec.category]
+                # The tokens are those of the shared call; read_with names the categories sharing them.
+                result["llm_usage"] = dict(usage)
+                if len(read_together) > 1:
+                    result["read_with"] = read_together
+                cache = _cache_file(spec, versions[spec.category], workspace, model, row_sector, doc_hash)
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                results[spec.category] = result
+            return results
+
+    def record(url: str, results: dict[str, dict]) -> None:
+        """Store one document's results in each category's file and update the counters."""
+        succeeded = [r for r in results.values() if "error" not in r]
+        if succeeded:
+            reporter.add("documents_processed")
+            reporter.add("pages_total", succeeded[0].get("pages_total", 0))
+            reporter.add("pages_sent", succeeded[0].get("pages_sent", 0))
+        else:
+            reporter.add("documents_failed")
+            reporter.failure(url, next(iter(results.values()))["error"])
+        for category, result in results.items():
+            run = by_category[category]
+            run.results = [r for r in run.results if r["source_url"] != url] + [result]
+            _save(run.results, run.output, single=False)
+            if "error" not in result:
+                reporter.add("quotes_not_found", result["unmatched_evidence_count"])
+                reporter.log(f"  [{category}] {url}\n    {_summary(run.spec, result)}")
+            if not run.stopped and run.stop_when and run.stop_when(run.results):
+                run.stopped = True
+                reporter.log(f"  {category}: target reached; its remaining sources will not be read.")
+
+    def next_document() -> Optional[tuple[str, dict[str, dict]]]:
+        """The next queued document that a category still needs (stopped ones dropped)."""
+        while queue and not reporter.cancelled():
+            url, wanted = queue.pop(0)
+            wanted = {c: row for c, row in wanted.items() if not by_category[c].stopped}
+            if wanted:
+                return url, wanted
+        return None
+
+    running: dict = {}
+    workers = max(1, workers)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="document") as pool:
+        # Keep at most `workers` documents in flight, so stopping early wastes little.
+        def submit_next() -> None:
+            item = next_document()
+            if item is not None:
+                running[pool.submit(work, *item)] = item[0]
+
+        for _ in range(workers):
+            submit_next()
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                url = running.pop(future)
+                record(url, future.result())
+                submit_next()
+    if reporter.cancelled():
+        reporter.log("  Stop requested; not starting more sources.")
+    return {run.category: run.results for run in runs}
 
 
 def run_extraction(
@@ -742,121 +1081,12 @@ def run_extraction(
     extra_terms: Optional[list[str]] = None,
     reporter: Optional[Reporter] = None,
 ) -> list[dict]:
-    """Step 2 for one category: read the source list best first and extract records.
-
-    Token-saving rules, none of which weakens the evidence checks:
-    - Each document is fetched and parsed once per country (text cache by content hash).
-    - Sources already extracted in this workspace are skipped; failed ones are retried.
-    - A document whose content was already read under another URL is recorded as a
-      duplicate of it, with no model call.
-    - A document another session of the country extracted with the same prompt, model,
-      sector and settings is copied from the extraction cache (keyed by content, not URL).
-    - Long documents: only the relevant pages are sent (select_pages).
-    - limit caps how many new sources are read; stop_when (given all results so far) ends
-      the run early, e.g. once the target number of entities is reached.
-    Up to `workers` documents are read at once (separate calls; one document's pages never
-    share a prompt with another's). Results are saved after every source. Returns every
-    result in the output file.
-    """
-    reporter = reporter or Reporter()
-    output = output or workspace.extractions_file(spec.category)
+    """Step 2 for one category (the command-line scripts); see run_extractions."""
     if rows is None:
         rows = read_csv_sources(workspace.source_list(spec.category))
-    model = model or gemini_model()
-
-    existing = load_results(output)
-    done = {r["source_url"] for r in existing if "error" not in r}
-    todo = [row for row in rows if row["url"].strip() not in done]
-    retry_urls = {row["url"].strip() for row in todo}
-    # Keep every earlier success, and earlier failures that are not being retried now.
-    results = [r for r in existing if "error" not in r or r["source_url"] not in retry_urls]
-    already = len(rows) - len(todo)
-    if limit is not None:
-        todo = todo[:limit]
-    if stop_when and stop_when(results):
-        reporter.log(f"{spec.category}: target already reached by {already} extracted source(s); nothing to read")
-        return results
-    reporter.log(f"{spec.category}: {len(todo)} source(s) to read"
-                 + (f", {already} already extracted" if already else ""))
-    if not todo:
-        return results
-
-    client = get_client()  # created once here, then shared by the worker threads
-    version = spec.version  # reads the prompt's source code, so compute it once per run
-    claim_lock = threading.Lock()
-    # content hash -> URL that holds it, so the same content is only ever read once
-    claimed = {r["content_hash"]: r["source_url"] for r in results if r.get("content_hash") and "error" not in r}
-
-    def work(row: dict) -> dict:
-        url = row["url"].strip()
-        row_sector = sector or row.get("sector", "").strip() or "Livestock"
-        with use_reporter(reporter), document_usage() as usage:
-            try:
-                local_file = resolve_local_path(workspace.country, row.get("local_path", "").strip())
-                document = load_document(workspace, url, local_file, use_cache)
-            except Exception as error:  # one bad document must never stop the run
-                return {"source_url": url, "error": f"{type(error).__name__}: {error}"}
-            doc_hash = document["content_hash"]
-            with claim_lock:
-                first = claimed.get(doc_hash)
-                if first is None:
-                    claimed[doc_hash] = url
-            if first is not None and first != url:
-                reporter.add("documents_duplicate")
-                return {"source_url": url, "duplicate_of": first, "document_title": document["title"],
-                        "document_kind": document["kind"], "content_hash": doc_hash,
-                        spec.items_key: [], "unmatched_evidence_count": 0}
-            cache = _cache_file(spec, version, workspace, model, row_sector, doc_hash)
-            if use_cache and cache.exists():
-                reporter.add("documents_cached")
-                return _with_url(json.loads(cache.read_text(encoding="utf-8")), url)
-            try:
-                result = extract_from_document(spec, client, model, document, url, workspace.country, row_sector,
-                                               row.get("snippet", "").strip(), reporter, extra_terms)
-            except Exception as error:
-                with claim_lock:
-                    claimed.pop(doc_hash, None)  # let another URL with this content try
-                return {"source_url": url, "content_hash": doc_hash, "error": f"{type(error).__name__}: {error}"}
-            result["llm_usage"] = dict(usage)
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            return result
-
-    pending = iter(todo)
-    running: dict = {}
-    stopped = False
-    workers = max(1, workers)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        # Keep at most `workers` sources in flight, so stopping early wastes little.
-        def submit_next() -> None:
-            row = next(pending, None)
-            if row is not None:
-                running[pool.submit(work, row)] = row["url"].strip()
-
-        for _ in range(workers):
-            submit_next()
-        while running:
-            finished, _ = wait(running, return_when=FIRST_COMPLETED)
-            for future in finished:
-                url = running.pop(future)
-                result = future.result()
-                results = [r for r in results if r["source_url"] != url] + [result]
-                if "error" in result:
-                    reporter.add("documents_failed")
-                    reporter.failure(url, result["error"])
-                else:
-                    reporter.add("documents_processed")
-                    reporter.add("quotes_not_found", result["unmatched_evidence_count"])
-                    reporter.add("pages_total", result.get("pages_total", 0))
-                    reporter.add("pages_sent", result.get("pages_sent", 0))
-                    reporter.log(f"  {url}\n    {_summary(spec, result)}")
-                _save(results, output, single=False)
-                if not stopped and (reporter.cancelled() or (stop_when and stop_when(results))):
-                    stopped = True
-                    reporter.log("  Target reached or stop requested; not starting more sources.")
-                if not stopped:
-                    submit_next()
-    return results
+    run = CategoryRun(spec, rows, output or workspace.extractions_file(spec.category), limit, stop_when)
+    return run_extractions([run], workspace, sector=sector, model=model, workers=workers,
+                           use_cache=use_cache, extra_terms=extra_terms, reporter=reporter)[spec.category]
 
 
 def _save(results: list[dict], output: Path, single: bool) -> None:
