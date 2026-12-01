@@ -37,10 +37,13 @@ LIST_FIELDS = ["funders", "implementers", "locations", "components", "digital_el
 
 # ─── Recognizing the same project ────────────────────────────────────────────────────────
 
+# (pattern, donor, context): a match counts only if `context` (when given) also appears in
+# the ID. A bare 10-digit number is too common to mean IFAD on its own, e.g. the Swiss IATI ID
+# "CH-4-2008004698" would otherwise look like an IFAD number and keep its sub-activities apart.
 ID_PATTERNS = [
-    (re.compile(r"\bP\d{6}\b", re.I), "WB"),         # World Bank: P180535
-    (re.compile(r"\b\d{5}-\d{3}\b"), "ADB"),         # ADB: 57307-001
-    (re.compile(r"\b\d{10}\b"), "IFAD"),             # IFAD: 2000005039
+    (re.compile(r"\bP\d{6}\b", re.I), "WB", None),            # World Bank: P180535
+    (re.compile(r"\b\d{5}-\d{3}\b"), "ADB", None),            # ADB: 57307-001
+    (re.compile(r"\b\d{10}\b"), "IFAD", re.compile(r"ifad|41108", re.I)),  # IFAD 2000005039; IATI XM-DAC-41108-...
 ]
 
 
@@ -53,7 +56,8 @@ def id_keys(project_id: Optional[str]) -> set[str]:
     """
     if not project_id:
         return set()
-    keys = {f"{donor}:{m.group(0).upper()}" for pattern, donor in ID_PATTERNS for m in pattern.finditer(project_id)}
+    keys = {f"{donor}:{m.group(0).upper()}" for pattern, donor, context in ID_PATTERNS
+            if context is None or context.search(project_id) for m in pattern.finditer(project_id)}
     return keys or {"ID:" + _normalize(project_id)}
 
 

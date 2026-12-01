@@ -8,10 +8,12 @@ const ICON: Record<string, string> = { completed: "✓", running: "●", failed:
 const COUNTERS: [string, string][] = [
   ["sources_discovered", "Sources found"],
   ["sources_to_read", "Picked to read"],
+  ["registry_projects", "Registry projects"],
   ["documents_processed", "Documents read"],
   ["documents_cached", "Reused (cache)"],
   ["documents_duplicate", "Duplicates skipped"],
   ["documents_failed", "Failed"],
+  ["documents_blocked", "Blocked by site"],
   ["pdfs_downloaded", "PDFs downloaded"],
   ["entities_extracted", "Entities found"],
   ["quotes_not_found", "Quotes not found"],

@@ -78,6 +78,22 @@ to a model your Vertex project can use. Optional settings:
   jobs, documents and chunks. Rate-limit responses (429) are retried with backoff; lower this if
   runs log many of them.
 - `SERPAPI_MAX_CONCURRENT` (default 4): searches run at once during discovery (speed only).
+- `IATI_API_KEY`: a free IATI Datastore v3 key (https://developer.iatistandard.org/). With it,
+  Projects research also takes projects from the IATI registry (ADB, IFAD, FAO, UNDP and most
+  donors publish there). Without it, only the World Bank registry is used.
+
+### Project registries
+
+When Projects is researched, the pipeline first asks donors' official registries
+(`src/project_registries.py`): the World Bank Projects API (public) and, with a key, the IATI
+Datastore. Registry projects cost no Gemini tokens, count toward the Projects target, and merge
+with projects found in documents (matched by donor ID, then name). Each field cites the
+registry record and is badged "registry record" in the evidence panel. A project counts only if
+it is for the country and tagged with the sector (direct) or names it in its title (indirect).
+
+Sites that refuse automated access (HTTP 401/403, e.g. some donor project pages) are labelled
+"blocked" in the Sources tab and not requested again during the run. The reader does not try
+to get around a refusal; the same projects usually come through the registries.
 
 ## Run the app
 

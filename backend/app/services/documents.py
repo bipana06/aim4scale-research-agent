@@ -55,7 +55,7 @@ def list_documents(session: dict) -> list[dict]:
         for result in load_results(ws.extractions_file(category)):
             doc = docs.setdefault(result["source_url"], {"url": result["source_url"], "title": "", "categories": [category],
                                                          "to_read": True, **_file_info(None)})
-            doc["status"] = "failed" if "error" in result else "read"
+            doc["status"] = ("blocked" if result.get("blocked") else "failed") if "error" in result else "read"
             doc["error"] = result.get("error") or doc.get("error")
             doc["title"] = result.get("document_title") or doc.get("title")
             doc["kind"] = result.get("document_kind")

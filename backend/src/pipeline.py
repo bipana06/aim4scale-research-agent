@@ -6,6 +6,7 @@ The steps are the existing scripts, called as functions:
     0 profile    country_profile.ensure_profile      (once per country and sector)
     1 discover   source_discovery.discover_sources   (SerpAPI, cached)
     1.5 triage   source_triage.triage_sources        (Gemini scores title + snippet)
+    1.8 registries project_registries.fetch_registry_projects (Projects only; official APIs, no Gemini)
     - download   source_discovery.download_pdfs      (only PDFs triage picked, if asked)
     2 extract    read_document.run_extractions       (Gemini reads documents, quotes checked)
     3 merge      merge_*.run_merge                   (one row per entity, no Gemini)
@@ -47,6 +48,7 @@ import extract_projects
 import merge_digital
 import merge_organizations
 import merge_projects
+import project_registries
 import read_document
 import source_discovery
 import source_triage
@@ -65,12 +67,14 @@ STEPS = [
     ("profile", "Building country profile"),
     ("discover", "Discovering sources"),
     ("triage", "Filtering and ranking sources"),
+    ("registries", "Checking donor project registries"),
     ("download", "Downloading documents"),
     ("extract", "Reading documents and extracting information"),
     ("verify", "Verifying evidence"),
     ("merge", "Updating research tables"),
     ("export", "Exporting workbook"),
 ]
+LABELS = dict(STEPS)
 
 
 @dataclass
@@ -95,6 +99,7 @@ class ResearchParams:
     refresh_profile: bool = False
     export: bool = True             # the app exports from its own (edited) tables instead
     include_indirect: bool = False  # keep indirectly related entities (flagged) in the tables
+    use_registries: bool = True     # Projects: also take projects from World Bank / IATI registries
 
     def __post_init__(self) -> None:
         self.categories = [canonical_category(c) for c in self.categories]
@@ -168,7 +173,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         summary["categories"][category] = {}
 
     # 0. Profile: shared by all sessions of the country, built once.
-    reporter.step("profile", STEPS[0][1])
+    reporter.step("profile", LABELS["profile"])
     profile: dict = {}
     try:
         path, profile, built = country_profile.ensure_profile(params.country, params.sector,
@@ -178,7 +183,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         reporter.failure("country profile", f"{type(error).__name__}: {error}")
 
     # 1. Discover.
-    reporter.step("discover", STEPS[1][1])
+    reporter.step("discover", LABELS["discover"])
     for category in cats:
         if reporter.cancelled():
             return summary
@@ -198,7 +203,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         reporter.log(f"{category}: {len(rows)} sources in the list")
 
     # 1.5 Triage.
-    reporter.step("triage", STEPS[2][1])
+    reporter.step("triage", LABELS["triage"])
     for category in cats:
         if reporter.cancelled():
             return summary
@@ -216,8 +221,24 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         reporter.add("sources_to_read", marked)
         summary["categories"][category]["marked_to_read"] = marked
 
+    # 1.8 Registries (Projects only): structured project records from donors' official APIs.
+    # They go into the Projects extraction file, so they count toward the target and fewer
+    # documents need reading; documents still add details registries don't have.
+    # TODO (deferred idea): run this right after the profile instead, so registry project
+    # names/IDs become discovery queries and triage can skip donor pages that only repeat
+    # registry data. Revisit once the evaluation baseline shows where time and tokens go.
+    if "Projects" in cats and params.use_registries:
+        reporter.step("registries", LABELS["registries"])
+        try:
+            counts = project_registries.fetch_registry_projects(
+                workspace, params.sector, _local_terms(profile), log=reporter.log)
+            summary["categories"]["Projects"]["registries"] = counts
+            reporter.add("registry_projects", sum(n for n in counts.values() if isinstance(n, int)))
+        except Exception as error:  # registries are a bonus; never stop the run
+            reporter.failure("project registries", f"{type(error).__name__}: {error}")
+
     # Download: only PDFs among the sources step 2 will actually read this run.
-    reporter.step("download", STEPS[3][1])
+    reporter.step("download", LABELS["download"])
     if not params.download_pdfs:
         reporter.log("Not downloading (PDFs are read in memory; turn on Download PDFs to keep copies)")
     else:
@@ -239,7 +260,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
     # 2. Extract: all categories together, best sources first, each stopping at its target.
     # A document in several categories' lists is read once for all of them (one model call
     # per chunk), and documents of different categories are read in parallel.
-    reporter.step("extract", STEPS[4][1])
+    reporter.step("extract", LABELS["extract"])
     if reporter.cancelled():
         return summary
     runs, counters, targets = [], {}, {}
@@ -275,7 +296,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
 
     # Verification happens inside step 2 (every quote is checked against the document text
     # as soon as it is extracted); this step reports the outcome per category.
-    reporter.step("verify", STEPS[5][1])
+    reporter.step("verify", LABELS["verify"])
     for category in cats:
         results = read_document.load_results(workspace.extractions_file(category))
         ok = [r for r in results if "error" not in r]
@@ -292,7 +313,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
                      f"{off_topic} found but not naming the entity (flagged for review)")
 
     # 3. Merge.
-    reporter.step("merge", STEPS[6][1])
+    reporter.step("merge", LABELS["merge"])
     merges = {"Organizations": merge_organizations.run_merge, "Projects": merge_projects.run_merge,
               "Digital": merge_digital.run_merge}
     for category in cats:
@@ -307,7 +328,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
     # 4. Export.
     if not params.export:
         return summary
-    reporter.step("export", STEPS[7][1])
+    reporter.step("export", LABELS["export"])
     try:
         output, counts = export_sheets.export_workbook(workspace)
         summary["workbook"] = str(output)

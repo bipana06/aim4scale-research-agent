@@ -25,6 +25,16 @@ import read_document  # noqa: E402
 from extract_projects import DocumentProjects, ProjectEvidence, ProjectExtraction  # noqa: E402
 from read_document import DocumentExtraction, Evidence, ExtractorSpec, OrganizationExtraction  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def no_registry_network(monkeypatch):
+    """Registry APIs are never called from tests; tests that need them supply responses."""
+    import project_registries
+
+    def offline(url, params, headers=None, attempts=3):
+        raise project_registries.RegistryError("offline in tests")
+    monkeypatch.setattr(project_registries, "_get_json", offline)
+
+
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch):
     """Point every country folder at a temporary directory."""

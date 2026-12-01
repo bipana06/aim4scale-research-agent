@@ -4,7 +4,7 @@ import { hostOf, shortDate } from "./ui";
 
 export default function Documents({ sessionId, version }: { sessionId: string; version: number }) {
   const [docs, setDocs] = useState<DocumentInfo[] | null>(null);
-  const [filter, setFilter] = useState<"all" | "read" | "failed" | "not read">("all");
+  const [filter, setFilter] = useState<"all" | "read" | "failed" | "blocked" | "not read">("all");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -19,7 +19,7 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
   return (
     <div className="documents">
       <div className="toolbar">
-        {(["all", "read", "failed", "not read"] as const).map((f) => (
+        {(["all", "read", "failed", "blocked", "not read"] as const).map((f) => (
           <button key={f} className={"chip" + (filter === f ? " active" : "")} onClick={() => setFilter(f)}>
             {f} ({f === "all" ? docs.length : count(f)})
           </button>
@@ -38,7 +38,9 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
                   <div className="muted small">{hostOf(d.url)}{d.kind ? ` · ${d.kind}` : ""}</div>
                 </td>
                 <td>
-                  <span className={`badge badge-${d.status === "read" ? "completed" : d.status === "failed" ? "failed" : "pending"}`}>{d.status}</span>
+                  <span className={`badge badge-${d.status === "read" ? "completed" : d.status === "failed" ? "failed" : d.status === "blocked" ? "cancelled" : "pending"}`}>
+                    {d.kind === "registry" ? "registry" : d.status}
+                  </span>
                   {d.error && <div className="muted small">{d.error.split("\n")[0].slice(0, 140)}</div>}
                 </td>
                 <td className="small">

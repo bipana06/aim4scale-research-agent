@@ -73,6 +73,7 @@ export interface Evidence {
   found?: boolean;
   mentions_entity?: boolean | null;
   added_by?: string;
+  origin?: string;   // "registry" when the item cites a donor registry record
 }
 
 export interface Row {

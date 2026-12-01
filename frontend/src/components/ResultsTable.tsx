@@ -210,6 +210,7 @@ function EvidenceList({ items, onAdd }: { items: Evidence[]; onAdd: (item: Evide
             {e.found === false && <span className="badge badge-failed">quote not found in source</span>}
             {e.mentions_entity === false && <span className="badge badge-pending">may not be about this entry</span>}
             {e.added_by === "user" && <span className="badge badge-new">added by you</span>}
+            {e.origin === "registry" && <span className="badge badge-completed" title="Published record from a donor registry API, not a document quote">registry record</span>}
             {e.source_url && <a href={e.source_url} target="_blank" rel="noreferrer">{hostOf(e.source_url)}</a>}
             {e.page ? <span className="muted"> · page {e.page}</span> : null}
           </div>

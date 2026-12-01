@@ -30,6 +30,7 @@ from dataclasses import dataclass, field as dc_field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence, Union
+from urllib.parse import urlparse
 
 import httpx
 import pymupdf
@@ -671,6 +672,23 @@ def _text_cache(workspace: Workspace) -> Path:
     return workspace.country_root / "cache" / "text"
 
 
+def _url_link(workspace: Workspace, url: str) -> Path:
+    """The text-cache file that points a URL at its content hash."""
+    return _text_cache(workspace) / "urls" / (hashlib.sha256(url.encode()).hexdigest()[:32] + ".txt")
+
+
+def _cached_text_exists(workspace: Workspace, url: str) -> bool:
+    """True if this URL's text was saved by an earlier run (so reading it needs no request)."""
+    return _url_link(workspace, url).exists()
+
+
+BLOCKED_CODES = {401, 403}  # the site refuses automated access
+
+
+class BlockedBySite(RuntimeError):
+    """A site refused to serve a document to the reader (HTTP 401/403)."""
+
+
 def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = None,
                   use_cache: bool = True) -> dict:
     """read_document() with a per-country text cache, adding "content_hash".
@@ -680,7 +698,7 @@ def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = N
     Extracted text is kept when downloaded PDFs expire.
     """
     folder = _text_cache(workspace)
-    link = folder / "urls" / (hashlib.sha256(url.encode()).hexdigest()[:32] + ".txt")
+    link = _url_link(workspace, url)
     if use_cache and link.exists():
         cached = folder / f"{link.read_text().strip()}.json"
         if cached.exists():
@@ -949,6 +967,9 @@ def run_extractions(
     client = get_client()  # created once here, then shared by the worker threads
     versions = {run.category: run.spec.version for run in runs}  # reads source code: once per run
     claim_lock = threading.Lock()
+    # Hosts that refused us (401/403) this run: their other pages are not requested again.
+    # We don't try to get around a refusal; the site has said no to automated access.
+    blocked_hosts: set[str] = set()
     # Per category: content hash -> URL holding it, so the same content is only read once.
     claimed = {run.category: {r["content_hash"]: r["source_url"] for r in run.results
                               if r.get("content_hash") and "error" not in r} for run in runs}
@@ -959,12 +980,23 @@ def run_extractions(
         row_sector = sector or first_row.get("sector", "").strip() or "Livestock"
         snippet = next((r.get("snippet", "").strip() for r in wanted.values() if r.get("snippet", "").strip()), "")
         with use_reporter(reporter), document_usage() as usage:
+            host = urlparse(url).netloc.lower()
+            with claim_lock:
+                blocked_before = host in blocked_hosts
             try:
                 local_file = next((resolve_local_path(workspace.country, r.get("local_path", "").strip())
                                    for r in wanted.values() if r.get("local_path", "").strip()), None)
+                if blocked_before and not (local_file or _cached_text_exists(workspace, url)):
+                    raise BlockedBySite(f"{host} refused automated access earlier in this run; not requested again.")
                 document = load_document(workspace, url, local_file, use_cache)
             except Exception as error:  # one bad document must never stop the run
-                return {category: {"source_url": url, "error": f"{type(error).__name__}: {error}"}
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in BLOCKED_CODES:
+                    with claim_lock:
+                        blocked_hosts.add(host)
+                    error = BlockedBySite(f"{host} refused automated access (HTTP {error.response.status_code}). "
+                                          "Check the donor's registry data, or add the document by hand.")
+                return {category: {"source_url": url, "error": f"{type(error).__name__}: {error}",
+                                   **({"blocked": True} if isinstance(error, BlockedBySite) else {})}
                         for category in wanted}
             doc_hash = document["content_hash"]
 
@@ -1022,8 +1054,9 @@ def run_extractions(
             reporter.add("pages_total", succeeded[0].get("pages_total", 0))
             reporter.add("pages_sent", succeeded[0].get("pages_sent", 0))
         else:
-            reporter.add("documents_failed")
-            reporter.failure(url, next(iter(results.values()))["error"])
+            first = next(iter(results.values()))
+            reporter.add("documents_blocked" if first.get("blocked") else "documents_failed")
+            reporter.failure(url, first["error"])
         for category, result in results.items():
             run = by_category[category]
             run.results = [r for r in run.results if r["source_url"] != url] + [result]
