@@ -189,7 +189,10 @@ SPEC = WebSpec(
     assessment=Assessment, instructions=_instructions, to_entry=_to_entry,
     keys=merge_organizations.name_keys,
     group_of=lambda entry: TYPE_GROUP.get(entry.get("organization_type") or ""),
-    check=check_contacts, contact_page=True, version="1", cache_dir="org_research")
+    check=check_contacts, contact_page=True,
+    not_this="a person, project, publication, event or website, not an organization",
+    screen_keep="donors, development banks, UN agencies and international NGOs active in the region, even when their {sector} work is not shown",
+    version="1", cache_dir="org_research")
 
 
 def research_organizations(workspace: Workspace, sector: str = "Livestock",
@@ -211,13 +214,16 @@ def cli(what: str, run, merge) -> None:
     parser.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES)
     parser.add_argument("--no-search-questions", action="store_true")
     parser.add_argument("--no-cache", action="store_true", help="re-check candidates checked before")
+    parser.add_argument("--refresh-candidates", action="store_true",
+                        help="ask the search questions again instead of reusing the country's candidate list")
     args = parser.parse_args()
     workspace = (Workspace.for_session(args.country, args.session) if args.session
                  else Workspace.for_country(args.country))
     reporter = Reporter()
     with use_reporter(reporter):
         counts = run(workspace, args.sector, max_candidates=args.max_candidates, reporter=reporter,
-                     search_questions=not args.no_search_questions, use_cache=not args.no_cache)
+                     search_questions=not args.no_search_questions, use_cache=not args.no_cache,
+                     refresh_candidates=args.refresh_candidates)
     records, _ = merge(workspace)
     tokens = {k: v for k, v in reporter.counters.items() if k.startswith("tokens_") and "_" not in k[7:]}
     print(json.dumps({"counts": counts, "rows": len(records), "tokens": tokens,

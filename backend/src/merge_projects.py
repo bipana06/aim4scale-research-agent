@@ -28,7 +28,8 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import Workspace, extractions_dir, merged_dir, show
-from merge_organizations import _best_name, _distinct, _normalize, name_keys, merge_status, STATUS_LABELS  # shared name matching
+from merge_organizations import (_best_name, _distinct, _normalize, acronym_forms, key_links, name_keys,  # shared name matching
+                                 name_words, merge_status, COUNTRY_PREFIX, STATUS_LABELS)
 
 # Fields where documents can disagree; status is handled separately (it changes over time).
 CONFLICT_FIELDS = ["approval_date", "start_date", "end_date", "financing"]
@@ -68,36 +69,41 @@ def donor_ids(keys: set[str]) -> set[str]:
 
 # Words that say nothing about which project it is.
 NAME_STOPWORDS = {"the", "of", "and", "for", "in", "to", "a", "an", "on", "project", "projects", "program",
-                  "programme", "phase", "support", "cambodia", "kingdom", "royal"}
+                  "programme", "phase", "support", "kingdom", "royal", "government"}
+PROJECT_WORDS = {"project", "projects", "program", "programme", "programs", "programmes", "phase", "support"}
 PHASE = re.compile(r"\b(phase\s*(?:[ivx]+|\d+)|[ivx]+$|\d{4}|ii|iii|iv)\b", re.I)
 
 
-def name_tokens(name: str) -> set[str]:
+def name_tokens(name: str, country: Optional[str] = None) -> set[str]:
     """Significant words of a project name, singular, with hyphens split ("value-chain" ->
-    value, chain). Used for fuzzy matching of the names different donors give one project."""
+    value, chain), without the country's name or adjective. Used for fuzzy matching of the
+    names different donors give one project."""
+    stem = (country or "").lower()[:COUNTRY_PREFIX]
     words = re.findall(r"[a-z0-9]+", re.sub(r"\([^)]*\)", " ", name.lower()))
-    return {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in words if w not in NAME_STOPWORDS}
+    return {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in words
+            if w not in NAME_STOPWORDS and not (len(stem) == COUNTRY_PREFIX and w.startswith(stem))}
 
 
 def _phases(name: str) -> set[str]:
     return {m.group(0).lower().replace(" ", "") for m in PHASE.finditer(name or "")}
 
 
-def similar_names(a: str, b: str) -> bool:
+def similar_names(a: str, b: str, country: Optional[str] = None) -> bool:
     """Same project under two names, e.g. the ADB and AIIB names of one co-financed project.
 
     Most of the shorter name's significant words (at least 5 of them) must appear in the
     longer one, and the names must not name different phases or years.
     """
-    ta, tb = name_tokens(a), name_tokens(b)
+    ta, tb = name_tokens(a, country), name_tokens(b, country)
     small = min(len(ta), len(tb))
     if small < 5 or _phases(a) != _phases(b):
         return False
     return len(ta & tb) / small >= 0.85
 
 
-def group_projects(entries: list[dict]) -> list[list[dict]]:
-    """Group entries that share an ID or a name, never joining two different donor IDs."""
+def group_projects(entries: list[dict], country: Optional[str] = None) -> list[list[dict]]:
+    """Group entries that share an ID or a name, never joining two different donor IDs. Two
+    names sharing only an acronym must also agree in their words (see key_links)."""
     parent = list(range(len(entries)))
     ids = [donor_ids(id_keys(e.get("project_id"))) for e in entries]  # donor IDs held by each group's root
 
@@ -121,14 +127,14 @@ def group_projects(entries: list[dict]) -> list[list[dict]]:
         for key in sorted(id_keys(entry.get("project_id")), key=lambda k: k.startswith("ID:")):
             owner.setdefault(key, i)
             join(owner[key], i)
-    for i, entry in enumerate(entries):
-        for key in name_keys(entry.get("project_name") or ""):
-            owner.setdefault("NAME:" + key, i)
-            join(owner["NAME:" + key], i)
     names = [e.get("project_name") or "" for e in entries]
+    key_sets = [name_keys(n) for n in names]
+    for a, b in key_links(key_sets, [ks & acronym_forms(n) for ks, n in zip(key_sets, names)],
+                          [name_words(n, country, PROJECT_WORDS) for n in names]):
+        join(a, b)
     for i in range(len(entries)):  # fuzzy names last, still blocked by different donor IDs
         for j in range(i + 1, len(entries)):
-            if root(i) != root(j) and similar_names(names[i], names[j]):
+            if root(i) != root(j) and similar_names(names[i], names[j], country):
                 join(i, j)
 
     groups: dict[int, list[dict]] = {}
@@ -237,9 +243,11 @@ def entries_from(data) -> list[dict]:
     return entries
 
 
-def merge_projects(documents: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
-    """Step 2 results -> (projects, left_out). No files, no Gemini."""
-    projects = [merge_group(g) for g in group_projects(entries_from(documents))]
+def merge_projects(documents: list[dict], include_indirect: bool = False,
+                   country: Optional[str] = None) -> tuple[list[dict], list[dict]]:
+    """Step 2 results -> (projects, left_out). No files, no Gemini. country: names that differ
+    only by the country's name or adjective can match."""
+    projects = [merge_group(g) for g in group_projects(entries_from(documents), country)]
     projects.sort(key=lambda p: (-len(p["sources"]), (p["project_name"] or "").lower()))
     if include_indirect:
         return projects, []
@@ -252,7 +260,7 @@ def run_merge(workspace: Workspace, include_indirect: bool = False) -> tuple[lis
     from merge_organizations import save_merged
     path = workspace.extractions_file("Projects")
     documents = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    projects, left_out = merge_projects(documents, include_indirect)
+    projects, left_out = merge_projects(documents, include_indirect, workspace.country)
     save_merged(projects, workspace.merged_json("Projects"), workspace.merged_csv("Projects"), write_csv)
     return projects, left_out
 

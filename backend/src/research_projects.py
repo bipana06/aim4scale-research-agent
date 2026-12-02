@@ -191,7 +191,10 @@ SPEC = WebSpec(
                   '(its donor project ID if found, else "")',
     assessment=ProjectAssessment, instructions=_instructions, to_entry=_to_entry,
     keys=project_keys, group_of=_group_of, check=check_project, self_reference=True,
-    search_with_sector=False, version="1", cache_dir="project_research")
+    search_with_sector=False,
+    not_this="an organization, report, event, law or policy document, not a project or programme",
+    screen_extra=lambda: f"is a project its name or snippet shows ended before {cutoff_year()}",
+    version="1", cache_dir="project_research")
 
 
 def research_projects(workspace: Workspace, sector: str = "Livestock", max_candidates: int = MAX_CANDIDATES,

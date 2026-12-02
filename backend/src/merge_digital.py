@@ -122,6 +122,17 @@ def _core_words(text: str, country: Optional[str]) -> list[str]:
     return specific or words
 
 
+def tool_words(name: str, country: Optional[str] = None) -> set[str]:
+    """The words that say which tool a name is, without acronyms ("MAHIS dashboard" has none,
+    so it is just MAHIS): what two names sharing only an acronym must agree on."""
+    words = set()
+    for part in re.split(r"\s+/\s+", name):
+        full = re.sub(r"\s*\(([^)]*)\)", "", part).strip()
+        tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9]+", full) if _is_acronym(t)}
+        words |= {w[:5] for w in _core_words(full, country) if w not in tokens and w not in GENERIC_WORDS}
+    return words
+
+
 def tool_keys(name: str, country: Optional[str] = None) -> set[str]:
     """Every key a tool can be recognized by; two entries sharing a key are the same tool.
 
@@ -219,7 +230,8 @@ def merge_tools(entries: list[dict], include_indirect: bool = False,
 
     country: lets "Mongolian X" and "Mongolia X" match (optional).
     """
-    groups = group_entries(entries, keys=lambda entry: tool_keys(entry["name"], country))
+    groups = group_entries(entries, keys=lambda entry: tool_keys(entry["name"], country),
+                           name=lambda entry: entry["name"], words=lambda entry: tool_words(entry["name"], country))
     tools = [merge_group(g) for g in groups]
     # A tool only mentioned in project documents, under generic names only, is not a findable
     # system; it stays in the project's "Digital elements" column.

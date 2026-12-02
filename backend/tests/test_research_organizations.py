@@ -45,7 +45,7 @@ def web(monkeypatch, data_dir):
     monkeypatch.setattr(wr, "serpapi_search", lambda query, *a, **k: list(fake["results"]))
     monkeypatch.setattr(wr, "find_related_pages", lambda url, country, contact=True: [])
     monkeypatch.setattr(wr, "candidates_from_sources",
-                        lambda spec, rows, country, sector, model, reporter=None:
+                        lambda spec, rows, country, sector, model, reporter=None, listed=None:
                         list(fake["listed"]) if spec.category == "Organizations" else list(fake.get(spec.category, [])))
     monkeypatch.setattr(wr, "candidates_from_search_question",
                         lambda spec, group, country, sector, model, reporter=None:
@@ -298,3 +298,76 @@ def test_search_spent_only_when_free_pages_fall_short(web, monkeypatch):
     web["answers"]["Heifer International"] = heifer_answer()
     counts = run(ws, search_budget=5)
     assert len(searches) == 1 and counts["new_searches"] == 1 and counts["verified"] == 1
+
+
+def test_pre_screen_drops_only_what_the_model_names_and_never_seeds(monkeypatch):
+    import research_organizations
+    from web_research import ScreenAnswer
+    monkeypatch.undo()  # the real screen_candidates, with a fake model
+    prompts = []
+
+    def fake(model, prompt, schema, *a):
+        prompts.append(prompt)
+        return ScreenAnswer.model_validate({"drop": [{"number": 2, "reason": "pet charity"},
+                                                     {"number": 99, "reason": "out of range"}]})
+    monkeypatch.setattr(wr, "_ask_structured", fake)
+    cands = [Candidate("Heifer International", origins={"sources"}),
+             Candidate("Phnom Penh Animal Welfare Society", origins={"sources"}),
+             Candidate("My Seed Org", origins={"seed"})]
+    kept, dropped = wr.screen_candidates(ro.SPEC, cands, "Cambodia", "Livestock", "m")
+    assert [c.name for c in kept] == ["Heifer International", "My Seed Org"]
+    assert [(c.name, r) for c, r in dropped] == [("Phnom Penh Animal Welfare Society", "pet charity")]
+    assert "My Seed Org" not in prompts[0]  # seeds are never screened
+
+    monkeypatch.setattr(wr, "_ask_structured", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    monkeypatch.setattr(wr.read_document, "_call_with_retry", lambda fn, reporter=None: fn())
+    kept, dropped = wr.screen_candidates(ro.SPEC, cands, "Cambodia", "Livestock", "m")
+    assert len(kept) == 3 and dropped == []  # a failed call keeps everything
+
+
+def test_second_run_reuses_the_country_candidate_list(web, monkeypatch):
+    calls = {"questions": 0, "listing_rows": []}
+
+    def question(spec, group, country, sector, model, reporter=None):
+        calls["questions"] += 1
+        return [c for c in web["questions"] if group["key"] in c.groups]
+
+    def listing(spec, rows, country, sector, model, reporter=None, listed=None):
+        calls["listing_rows"].append(len(rows))
+        if listed is not None:
+            listed.update(r["url"] for r in rows)
+        return list(web["listed"]) if rows else []
+
+    monkeypatch.setattr(wr, "candidates_from_search_question", question)
+    monkeypatch.setattr(wr, "candidates_from_sources", listing)
+    monkeypatch.setattr(wr, "source_rows", lambda ws: [{"url": "https://a.org/1", "title": "t", "snippet": "s"}])
+    web["listed"] = [Candidate("Heifer International", origins={"sources"})]
+    web["results"] = [{"link": "https://www.heifer.org/cambodia", "title": "Heifer Cambodia", "snippet": "Heifer International Cambodia"}]
+    web["pages"] = {"https://www.heifer.org/cambodia": page(COUNTRY_PAGE)}
+    web["answers"]["Heifer International"] = heifer_answer()
+
+    first = run(Workspace.for_session("Cambodia", "one"))
+    asked_first = calls["questions"]
+    assert first["verified"] == 1 and asked_first == len(ro.SPEC.groups)
+
+    # A new session of the same country: nothing asked or listed again, the check is cached.
+    second = run(Workspace.for_session("Cambodia", "two"))
+    assert calls["questions"] == asked_first and calls["listing_rows"] == [1, 0]
+    assert second["verified"] == 1 and len(web["asked"]) == 1
+
+    # Refresh asks the questions again.
+    ro.research_organizations(Workspace.for_session("Cambodia", "three"),
+                             refresh_candidates=True, gap_round=False)
+    assert calls["questions"] == 2 * asked_first
+
+
+def test_cached_check_is_reused_for_another_wording_but_not_for_a_shared_acronym(web):
+    ws = Workspace.for_country("Cambodia")
+    spec = ro.SPEC
+    model = wr.fast_model()
+    result = {"candidate": "Asian Development Bank (ADB)", "status": "verified", "organizations": [], "pages": []}
+    path = wr._cache_file(spec, ws, Candidate(result["candidate"]), "Livestock", model)
+    wr._save(path, result)
+    wr._remember_check(spec, ws, "Livestock", model, path, [result["candidate"]])
+    assert wr.cached_check(spec, ws, Candidate("Asian Development Bank (ADB) Cambodia"), "Livestock", model) == result
+    assert wr.cached_check(spec, ws, Candidate("Agence de Développement Bretonne (ADB)"), "Livestock", model) is None

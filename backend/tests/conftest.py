@@ -46,6 +46,7 @@ def no_web_research_network(monkeypatch):
     monkeypatch.setattr(web_research, "candidates_from_search_question", lambda *a, **k: [])
     monkeypatch.setattr(web_research, "serpapi_search", lambda *a, **k: [])
     monkeypatch.setattr(web_research, "is_cached", lambda *a, **k: False)  # ignore the real search cache
+    monkeypatch.setattr(web_research, "screen_candidates", lambda spec, cands, *a, **k: (list(cands), []))
     monkeypatch.setattr(research_digital, "from_organizations", lambda *a, **k: [])
     monkeypatch.delenv("SERPAPI_API_KEY", raising=False)
 

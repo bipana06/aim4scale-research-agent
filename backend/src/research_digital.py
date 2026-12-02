@@ -151,8 +151,12 @@ SPEC = WebSpec(
     question_keys='"type" (kind of tool), "operator" (who runs it, if found) and "website" (its website '
                   'or app link if found, else "")',
     assessment=ToolAssessment, instructions=_instructions, to_entry=_to_entry,
-    keys=merge_digital.tool_keys, group_of=lambda entry: TYPE_GROUP.get(entry.get("tool_type") or ""),
-    check=check_tool, version="1", cache_dir="digital_research")
+    keys=merge_digital.tool_keys, words=merge_digital.tool_words, group_of=lambda entry: TYPE_GROUP.get(entry.get("tool_type") or ""),
+    check=check_tool,
+    not_this="an organization, project or programme, or a general technology such as mobile "
+             "phones, not a specific digital tool",
+    screen_keep="digital finance, banking, payment and insurance services farmers can use, and government information systems",
+    version="1", cache_dir="digital_research")
 
 
 # ─── Candidates handed over by the other sheets ──────────────────────────────────────────

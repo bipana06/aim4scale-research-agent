@@ -63,8 +63,8 @@ def name_keys(name: str, country: Optional[str] = None) -> set[str]:
     """Every key an organization can be recognized by.
 
     "Ministry of Agriculture, Forestry and Fisheries (MAFF)" gives the full name and "maff";
-    "The World Bank" gives "worldbank"; "MAFF" on its own gives "maff". Two entries that
-    share any key are treated as the same organization.
+    "The World Bank" gives "worldbank"; "MAFF" on its own gives "maff". An acronym is a
+    weaker key than a full name: see key_links.
     A company suffix doesn't count ("CamCow Co., Ltd." = "CamCow"). With country given, the
     country's name doesn't either ("Heifer International Cambodia" = "Heifer International").
     """
@@ -90,13 +90,107 @@ def name_keys(name: str, country: Optional[str] = None) -> set[str]:
     return {k for k in keys if k}
 
 
-def group_entries(entries: list[dict], keys=None) -> list[list[dict]]:
-    """Group entries that share a name key (directly or through a chain of entries).
+# Words that don't say which body a name is: "of", "the", French "de", office words.
+NAME_FILLER = {"the", "of", "and", "for", "in", "on", "to", "a", "an", "at", "by", "de", "du", "des",
+               "la", "le", "les", "et", "d", "l", "country", "office", "mission", "representation",
+               "delegation", "team"}
+WORD_PREFIX = 5      # "Agricultural"/"Agriculture", "Organisation"/"Organization" compare equal
+COUNTRY_PREFIX = 5   # "Cambodia"/"Cambodian"/"Cambodge", "Mongolia"/"Mongolian"
+SAME_WORDS = 0.75    # share of the shorter name's words the other name must have
+
+
+def acronym_forms(name: str) -> set[str]:
+    """Normalized acronyms and short names in a name ("MAFF", "(CelAgrid)", "MAHIS-2" -> also
+    "mahis"): the keys that are only letters, which two different bodies can share."""
+    found = set()
+    for token in re.findall(r"\(([^)]*)\)", name) + re.findall(r"[A-Za-z0-9][\w-]*", name):
+        token = token.strip()
+        if _is_acronym(token) or _is_short_name(token):
+            found |= {_normalize(token), _normalize(re.sub(r"[-\s]*(?:\d+|[IVX]+)$", "", token))}
+    return found - {""}
+
+
+def name_words(name: str, country: Optional[str] = None, generic: set = frozenset()) -> set[str]:
+    """The words that say which body a name is, cut to their first letters: no acronyms,
+    filler, office words, company suffix, the country's name or adjective, or generic words.
+    Empty for a bare acronym ("MAFF") or an office of one ("FAO Cambodia Country Office")."""
+    full = COMPANY_SUFFIX.sub("", re.sub(r"\([^)]*\)", " ", name).strip())
+    stem = (country or "").lower()[:COUNTRY_PREFIX]
+    words = set()
+    for token in re.findall(r"[A-Za-z0-9]+", full):
+        word = token.lower()
+        if (_is_acronym(token) or _is_short_name(token) or word in NAME_FILLER or word in generic
+                or (len(stem) == COUNTRY_PREFIX and word.startswith(stem))):
+            continue
+        words.add(word[:WORD_PREFIX])
+    return words
+
+
+def same_words(a: set[str], b: set[str]) -> bool:
+    """Two full names that agree: most of the shorter one's words are in the other (at least
+    two, unless a name has only one). "Asian Development Bank" and "African Development Bank"
+    don't; "Department of Animal Health and Production" and "General Directorate of Animal
+    Health and Production" do."""
+    small = min(len(a), len(b))
+    shared = len(a & b)
+    return small > 0 and shared >= min(2, small) and shared / small >= SAME_WORDS
+
+
+def key_links(key_sets: list[set], weak_sets: list[set], word_sets: list[set]) -> list[tuple[int, int]]:
+    """Pairs of entries that are the same entity, from their keys.
+
+    A full-name key links every entry that has it. An acronym key (weak_sets) is weaker, since
+    "AFD" is both Action for Development and Agence Française de Développement:
+      - two full names sharing it link only if their words agree (same_words);
+      - an entry that is only the acronym (no words of its own, like "AFD" or "AFD Cambodia
+        Office") links to the full names with it only when they are all one body; when they
+        are different bodies it is ambiguous and stays apart from both.
+    """
+    links = []
+    owner: dict[str, int] = {}
+    for i, keys in enumerate(key_sets):
+        for key in keys - weak_sets[i]:
+            if key in owner:
+                links.append((owner[key], i))
+            else:
+                owner[key] = i
+    holders: dict[str, list[int]] = {}
+    for i, weak in enumerate(weak_sets):
+        for key in weak:
+            holders.setdefault(key, []).append(i)
+    for indexes in holders.values():
+        full = [i for i in indexes if word_sets[i]]
+        bare = [i for i in indexes if not word_sets[i]]
+        body = {i: i for i in full}  # which body each full name belongs to, for this acronym
+
+        def top(i: int) -> int:
+            while body[i] != i:
+                i = body[i]
+            return i
+        for n, a in enumerate(full):
+            for b in full[n + 1:]:
+                if same_words(word_sets[a], word_sets[b]):
+                    links.append((a, b))
+                    body[top(b)] = top(a)
+        if len({top(i) for i in full}) <= 1:
+            links += [(bare[0], i) for i in bare[1:] + full[:1]] if bare else []
+        else:
+            links += [(bare[0], i) for i in bare[1:]]
+    return links
+
+
+def group_entries(entries: list[dict], keys=None, name=None, words=None) -> list[list[dict]]:
+    """Group entries that are the same entity (directly or through a chain of entries).
 
     keys(entry) -> set of keys; by default the organization name keys. Digital tools pass
-    their own (see merge_digital.tool_keys).
+    their own (see merge_digital.tool_keys). name(entry) -> the entry's name; words(entry) ->
+    the words that say which entity it is (name_words by default), for acronym keys (key_links).
     """
     keys = keys or (lambda entry: name_keys(entry["organization_name"]))
+    name = name or (lambda entry: entry.get("organization_name") or entry.get("name") or "")
+    words = words or (lambda entry: name_words(name(entry)))
+    key_sets = [keys(entry) for entry in entries]
+    weak_sets = [ks & acronym_forms(name(entry)) for ks, entry in zip(key_sets, entries)]
     parent = list(range(len(entries)))
 
     def root(i: int) -> int:
@@ -105,13 +199,8 @@ def group_entries(entries: list[dict], keys=None) -> list[list[dict]]:
             i = parent[i]
         return i
 
-    owner: dict[str, int] = {}  # key -> first entry seen with it
-    for i, entry in enumerate(entries):
-        for key in keys(entry):
-            if key in owner:
-                parent[root(i)] = root(owner[key])
-            else:
-                owner[key] = i
+    for a, b in key_links(key_sets, weak_sets, [words(entry) for entry in entries]):
+        parent[root(b)] = root(a)
 
     groups: dict[int, list[dict]] = {}
     for i, entry in enumerate(entries):
@@ -222,7 +311,8 @@ def merge_organizations(documents: list[dict], include_indirect: bool = False,
     after every source to count how many organizations have been found so far.
     country: also match names that differ only by the country's name (see name_keys)."""
     keys = (lambda entry: name_keys(entry["organization_name"], country)) if country else None
-    organizations = [merge_group(g) for g in group_entries(entries_from(documents), keys)]
+    words = lambda entry: name_words(entry["organization_name"], country)
+    organizations = [merge_group(g) for g in group_entries(entries_from(documents), keys, words=words)]
     organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
     if include_indirect:
         return organizations, []

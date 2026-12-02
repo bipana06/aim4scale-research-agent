@@ -44,7 +44,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urljoin, urlparse
@@ -65,8 +66,11 @@ import merge_organizations
 import read_document
 
 DEFAULT_FAST_MODEL = "gemini-3-flash-preview"
+DEFAULT_CHECK_THINKING = 1024  # thinking tokens per candidate check (WEB_THINKING_BUDGET)
 MAX_CANDIDATES = 80           # cost ceiling per sheet and run: candidates verified (best supported first)
 GAP_EXTRA = 20                # the gap round may check this many more
+CANDIDATE_CACHE_DAYS = 30     # a country's candidate list is reused this long (refresh to ask again)
+CACHE_MATCH_MIN = 6           # a cached check is reused for a name sharing a key this long (not bare acronyms)
 PAGES_PER_CANDIDATE = 3       # pages opened per candidate, besides an organization's contact page
 PDF_PAGES_PER_DOCUMENT = 3    # pages of a PDF skimmed: those naming the candidate
 EXCERPT_CHARS = 9_000         # most text sent per page (~2k tokens)
@@ -79,6 +83,21 @@ VERIFIED, REQUIRES_VERIFICATION, REJECTED = "verified", "requires_verification",
 def fast_model() -> str:
     """Model for checking candidates: GEMINI_FAST_MODEL, else a flash model."""
     return os.environ.get("GEMINI_FAST_MODEL") or DEFAULT_FAST_MODEL
+
+
+def checking_thinking_budget() -> Optional[int]:
+    """Thinking tokens allowed per candidate check: WEB_THINKING_BUDGET, default
+    DEFAULT_CHECK_THINKING; "auto" lets the model decide. The check is a short read-and-quote
+    task whose quotes are verified by code: on 19 Cambodia candidates, capped checks gave the
+    same verdicts as uncapped ones (one borderline case flips either way), with no thinking
+    tokens and about 4x faster."""
+    value = os.environ.get("WEB_THINKING_BUDGET", "").strip().lower()
+    if value == "auto":
+        return None
+    try:
+        return int(value) if value else DEFAULT_CHECK_THINKING
+    except ValueError:
+        return DEFAULT_CHECK_THINKING
 
 
 # ─── What a sheet supplies ───────────────────────────────────────────────────────────────
@@ -122,6 +141,12 @@ class WebSpec:
     search_with_sector: bool = True  # add the sector to the exact-name search
     version: str = "1"              # bump when the prompt or checks change: cached results are redone
     cache_dir: str = ""
+    not_this: str = ""              # what is NOT this sheet's kind of thing, for the pre-screen
+    screen_extra: Optional[Callable[[], str]] = None  # extra pre-screen rule (e.g. a project's period)
+    screen_keep: str = ""           # what the pre-screen must always keep ("{sector}" is filled in)
+    # words(name, country) -> the words that say which entity a name is; two names sharing only
+    # an acronym are the same entity only if these agree (merge_organizations.key_links).
+    words: Callable[[str, Optional[str]], set] = merge_organizations.name_words
 
 
 # ─── Candidates ──────────────────────────────────────────────────────────────────────────
@@ -167,9 +192,9 @@ numbers of the results that name it. Only names that appear in the results; skip
 descriptions that name nothing specific."""
 
 
-def _ask_structured(model: str, prompt: str, schema: type) -> BaseModel:
+def _ask_structured(model: str, prompt: str, schema: type, thinking_budget: Optional[int] = None) -> BaseModel:
     response = get_client().models.generate_content(model=model, contents=prompt,
-                                                    config=structured_config(schema))
+                                                    config=structured_config(schema, thinking_budget))
     parsed = response.parsed
     if not isinstance(parsed, schema):
         if not response.text:
@@ -179,8 +204,9 @@ def _ask_structured(model: str, prompt: str, schema: type) -> BaseModel:
 
 
 def candidates_from_sources(spec: WebSpec, rows: list[dict], country: str, sector: str, model: str,
-                            reporter: Optional[Reporter] = None) -> list[Candidate]:
-    """Names in the titles and snippets of discovered sources (no page is opened)."""
+                            reporter: Optional[Reporter] = None, listed: Optional[set] = None) -> list[Candidate]:
+    """Names in the titles and snippets of discovered sources (no page is opened). The URLs of
+    the rows that were listed successfully are added to `listed` (for the candidate cache)."""
     found: list[Candidate] = []
     numbered = list(enumerate(rows, start=1))
     for start in range(0, len(numbered), SNIPPET_BATCH):
@@ -193,11 +219,92 @@ def candidates_from_sources(spec: WebSpec, rows: list[dict], country: str, secto
                 reporter.failure(f"listing {spec.noun}s in search results", f"{type(error).__name__}: {error}")
             continue
         by_number = dict(batch)
+        if listed is not None:
+            listed.update(r.get("url", "") for _, r in batch)
         for item in answer.items:
             mentions = [{k: by_number[n].get(k, "") for k in ("url", "title", "snippet")}
                         for n in item.rows if n in by_number]
             found.append(Candidate(item.name.strip(), item.type or "", origins={"sources"}, mentions=mentions))
     return found
+
+
+SCREEN_BATCH = 60  # candidates per pre-screen call
+
+
+class ScreenDrop(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    number: int
+    reason: str = Field(description="A few words: why it is clearly out of scope")
+
+
+class ScreenAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    drop: list[ScreenDrop] = Field(default_factory=list)
+
+
+def _screen_line(number: int, candidate: Candidate) -> str:
+    known = [f"type: {candidate.type_hint}"] if candidate.type_hint else []
+    known += [f"{k}: {v}" for k, v in candidate.hints.items() if v]
+    if candidate.website:
+        known.append(f"website: {candidate.website}")
+    seen = next((m for m in candidate.mentions if m.get("snippet") or m.get("title")), None)
+    if seen:
+        known.append(f'seen in: "{seen.get("title", "")} — {seen.get("snippet", "")}"'[:300])
+    return f"[{number}] {candidate.name}" + (f" ({'; '.join(known)})" if known else "")
+
+
+def screen_candidates(spec: WebSpec, candidates: list[Candidate], country: str, sector: str, model: str,
+                      reporter: Optional[Reporter] = None) -> tuple[list[Candidate], list[tuple[Candidate, str]]]:
+    """Drop names that are plainly out of scope before any page is opened or searched (one
+    cheap call per SCREEN_BATCH names). Conservative: when unsure the model keeps a name, a
+    failed call keeps the whole batch, and names the user typed in (seeds) are never dropped.
+    Returns (kept, [(dropped, reason)])."""
+    s = sector.lower()
+    extra = spec.screen_extra() if spec.screen_extra else ""
+    rules = [f"is not a {spec.noun} at all ({spec.not_this})" if spec.not_this else f"is not a {spec.noun} at all",
+             f"works only in other countries, not in {country}",
+             f"has nothing to do with {s} or farming (e.g. a pet charity, a sports body, a grocery shop)"]
+    if extra:
+        rules.append(extra)
+    kept, dropped = [], []
+    screened = [c for c in candidates if "seed" not in c.origins]
+    kept += [c for c in candidates if "seed" in c.origins]
+    for start in range(0, len(screened), SCREEN_BATCH):
+        batch = screened[start:start + SCREEN_BATCH]
+        lines = "\n".join(_screen_line(i, c) for i, c in enumerate(batch, start=1))
+        prompt = f"""Candidate {spec.noun}s for a {s} assessment of {country}, with what is known about each:
+
+{lines}
+
+Which are CLEARLY out of scope? Drop a candidate only if what is shown makes it plain that it:
+""" + "\n".join(f"- {r}" for r in rules) + f"""
+""" + (f"Always keep {spec.screen_keep.format(sector=s)}.\n" if spec.screen_keep else "") + f"""When in doubt, keep it: every kept name is checked on its own pages afterwards. Give the number
+and a short reason for each candidate to drop. An empty list is fine."""
+        try:
+            answer = read_document._call_with_retry(lambda: _ask_structured(model, prompt, ScreenAnswer), reporter)
+        except Exception as error:  # keep the batch: screening is a saving, never a filter of record
+            if reporter:
+                reporter.failure(f"pre-screening {spec.noun}s", f"{type(error).__name__}: {error}")
+            kept += batch
+            continue
+        reasons = {d.number: d.reason for d in answer.drop if 1 <= d.number <= len(batch)}
+        for i, candidate in enumerate(batch, start=1):
+            if i in reasons:
+                dropped.append((candidate, reasons[i]))
+            else:
+                kept.append(candidate)
+    order = {id(c): i for i, c in enumerate(candidates)}
+    kept.sort(key=lambda c: order[id(c)])
+    return kept, dropped
+
+
+def _log_screened(label: str, dropped: list[tuple[Candidate, str]], reporter: Reporter) -> None:
+    if not dropped:
+        return
+    reporter.add("web_screened_out", len(dropped))
+    reporter.log(f"{label}: {len(dropped)} names left out before checking (clearly out of scope):")
+    for candidate, reason in dropped:
+        reporter.log(f"  · {candidate.name}: {reason}")
 
 
 SEARCH_QUESTION = """Use Google Search to find {ask} in {country} ({sector}).
@@ -219,16 +326,21 @@ def _parse_json_array(text: str) -> list[dict]:
 
 
 def candidates_from_search_question(spec: WebSpec, group: dict, country: str, sector: str, model: str,
-                                    reporter: Optional[Reporter] = None) -> list[Candidate]:
+                                    reporter: Optional[Reporter] = None) -> Optional[list[Candidate]]:
     """Names from one narrow Gemini + Google Search question. Nothing here is trusted yet:
-    every name is checked on real pages before it reaches the sheet."""
+    every name is checked on real pages before it reaches the sheet. None if the call failed
+    (so the candidate cache asks again next run)."""
     prompt = SEARCH_QUESTION.format(ask=group["ask"].format(sector=sector.lower()), sector=sector.lower(),
                                     country=country, keys=spec.question_keys)
+
+    budget = checking_thinking_budget()  # a list-making task: the same cap as the checks
 
     def ask():
         response = get_client().models.generate_content(
             model=model, contents=prompt,
-            config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())]))
+            config=types.GenerateContentConfig(
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+                thinking_config=types.ThinkingConfig(thinking_budget=budget) if budget is not None else None))
         grounding = response.candidates[0].grounding_metadata if response.candidates else None
         if reporter:
             reporter.add("grounded_searches", len(getattr(grounding, "web_search_queries", None) or []))
@@ -239,7 +351,7 @@ def candidates_from_search_question(spec: WebSpec, group: dict, country: str, se
     except Exception as error:
         if reporter:
             reporter.failure(f"search question: {group['label']}", f"{type(error).__name__}: {error}")
-        return []
+        return None
     return [Candidate(str(d["name"]).strip(), str(d.get("type") or ""), _plain_site(d.get("website")),
                       origins={"search question"}, groups={group["key"]},
                       mentions=[{"url": _plain_site(d.get("source")), "title": "", "snippet": "", "lead": True}]
@@ -252,7 +364,8 @@ def merge_candidates(spec: WebSpec, candidates: list[Candidate], country: Option
     """One candidate per entity (the sheet's merge keys), best supported first."""
     groups = merge_organizations.group_entries(
         [{"name": c.name, "candidate": c} for c in candidates],
-        lambda entry: spec.keys(entry["name"], country))
+        lambda entry: spec.keys(entry["name"], country), name=lambda entry: entry["name"],
+        words=lambda entry: spec.words(entry["name"], country))
     merged = []
     for group in groups:
         items = [g["candidate"] for g in group]
@@ -270,6 +383,66 @@ def merge_candidates(spec: WebSpec, candidates: list[Candidate], country: Option
             hints))
     merged.sort(key=lambda c: (-c.support(), c.name.lower()))
     return merged
+
+
+# ─── Candidate cache: the same country gets the same list ───────────────────────────────
+#
+# The search questions, the listing of discovery results and the pre-screen are asked once
+# per country, sheet and sector, and their result is reused by later runs and sessions for
+# CANDIDATE_CACHE_DAYS: Gemini words its answers differently each time, so asking again would
+# only bring in re-worded names that all need checking. New discovery results (e.g. from a
+# chat request) are still listed, and names handed over by other sheets or typed in are added.
+
+
+def _candidate_to_dict(c: Candidate) -> dict:
+    data = asdict(c)
+    data["origins"], data["groups"] = sorted(c.origins), sorted(c.groups)
+    return data
+
+
+def _candidate_from_dict(d: dict) -> Candidate:
+    return Candidate(d["name"], d.get("type_hint", ""), d.get("website", ""), set(d.get("origins", [])),
+                     list(d.get("mentions", [])), set(d.get("groups", [])), dict(d.get("hints", {})))
+
+
+def _candidate_cache_file(spec: WebSpec, workspace: Workspace, sector: str) -> Path:
+    name = f"{spec.cache_dir or spec.items_key}_{re.sub(r'[^a-z0-9]+', '_', sector.lower())}.json"
+    return workspace.country_root / "cache" / "candidates" / name
+
+
+def empty_candidate_cache(spec: WebSpec) -> dict:
+    return {"version": spec.version, "created": datetime.now(timezone.utc).isoformat(),
+            "listed_urls": [], "questions": [], "candidates": [], "screened_out": {}}
+
+
+def load_candidate_cache(spec: WebSpec, workspace: Workspace, sector: str) -> dict:
+    """The saved candidate list, or an empty one if there is none, it is older than
+    CANDIDATE_CACHE_DAYS or the sheet's definition changed (spec.version)."""
+    empty = empty_candidate_cache(spec)
+    path = _candidate_cache_file(spec, workspace, sector)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        created = datetime.fromisoformat(data["created"])
+    except (OSError, ValueError, KeyError):
+        return empty
+    if data.get("version") != spec.version or datetime.now(timezone.utc) - created > timedelta(days=CANDIDATE_CACHE_DAYS):
+        return empty
+    return data
+
+
+def save_candidate_cache(spec: WebSpec, workspace: Workspace, sector: str, data: dict) -> None:
+    path = _candidate_cache_file(spec, workspace, sector)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _save(path, data)
+
+
+HANDED_OVER = {"seed", "project", "organization"}  # added fresh each run, not cached
+
+
+def _strong_keys(spec: WebSpec, name: str, country: Optional[str]) -> set:
+    """Name keys long enough to identify an entity on their own (no bare acronyms: "AFD" is
+    both Action for Development and Agence Française de Développement)."""
+    return {k for k in spec.keys(name, country) if len(k) >= CACHE_MATCH_MIN}
 
 
 # ─── Pages for one candidate ─────────────────────────────────────────────────────────────
@@ -535,7 +708,8 @@ should show it in {country}."""
 def ask_assessment(spec: WebSpec, model: str, candidate: Candidate, sources: list[dict], country: str,
                    sector: str) -> BaseModel:
     """One model call: is this candidate real and in scope, and its row. Tests replace this."""
-    return _ask_structured(model, _assess_prompt(spec, candidate, sources, country, sector), spec.assessment)
+    return _ask_structured(model, _assess_prompt(spec, candidate, sources, country, sector), spec.assessment,
+                           checking_thinking_budget())
 
 
 def _open(workspace: Workspace, url: str, reporter: Optional[Reporter]) -> Optional[dict]:
@@ -560,6 +734,73 @@ def _cache_file(spec: WebSpec, workspace: Workspace, candidate: Candidate, secto
             / (hashlib.sha256(key.encode()).hexdigest()[:24] + ".json"))
 
 
+_index_lock = threading.Lock()
+_indexes: dict = {}
+
+
+def _index_file(spec: WebSpec, workspace: Workspace, sector: str, model: str) -> Path:
+    key = "|".join([spec.version, model, sector.lower()])
+    return _cache_file(spec, workspace, Candidate("x"), sector, model).parent / \
+        f"index_{hashlib.sha256(key.encode()).hexdigest()[:12]}.json"
+
+
+def _check_index(spec: WebSpec, workspace: Workspace, sector: str, model: str) -> dict:
+    """{strong name key: cache file name} for one sheet, model and sector. Built from the
+    cached results the first time (their file name proves which model and version made them)."""
+    path = _index_file(spec, workspace, sector, model)
+    with _index_lock:
+        if str(path) in _indexes:
+            return _indexes[str(path)]
+        index: dict = {}
+        if path.exists():
+            try:
+                index = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                index = {}
+        else:
+            for file in path.parent.glob("*.json") if path.parent.exists() else []:
+                if file.name.startswith("index_"):
+                    continue
+                try:
+                    name = json.loads(file.read_text(encoding="utf-8")).get("candidate")
+                except (OSError, ValueError):
+                    continue
+                if name and _cache_file(spec, workspace, Candidate(name), sector, model) == file:
+                    for key in _strong_keys(spec, name, workspace.country):
+                        index.setdefault(key, file.name)
+        _indexes[str(path)] = index
+        return index
+
+
+def _remember_check(spec: WebSpec, workspace: Workspace, sector: str, model: str, path: Path, names: list[str]) -> None:
+    index = _check_index(spec, workspace, sector, model)
+    with _index_lock:
+        changed = False
+        for name in names:
+            for key in _strong_keys(spec, name, workspace.country):
+                if key not in index:
+                    index[key], changed = path.name, True
+        if changed:
+            _save(_index_file(spec, workspace, sector, model), index)
+
+
+def cached_check(spec: WebSpec, workspace: Workspace, candidate: Candidate, sector: str, model: str) -> Optional[dict]:
+    """The earlier check of this candidate: same name keys, else a cached check of the same
+    entity under another wording ("ADB Cambodia" = "Asian Development Bank (ADB)")."""
+    exact = _cache_file(spec, workspace, candidate, sector, model)
+    paths = [exact] if exact.exists() else []
+    if not paths:
+        index = _check_index(spec, workspace, sector, model)
+        paths = [exact.parent / index[k] for k in sorted(_strong_keys(spec, candidate.name, workspace.country))
+                 if k in index]
+    for path in paths:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _save(path: Path, result: dict) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -581,10 +822,11 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
      <items_key>: [entry] (empty unless kept), "pages", "reason", ...}."""
     country = workspace.country
     cache = _cache_file(spec, workspace, candidate, sector, model)
-    if use_cache and cache.exists():
+    earlier = cached_check(spec, workspace, candidate, sector, model) if use_cache else None
+    if earlier is not None:
         if reporter:
             reporter.add("web_cached")
-        return json.loads(cache.read_text(encoding="utf-8"))
+        return earlier
 
     # 1. Free leads first: pages discovery found that name it, its own website (from the
     # search questions) and the page a search question said it found it on. A SerpAPI search
@@ -719,7 +961,10 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
         spec.items_key: [] if status == REJECTED else [entry],
         "unmatched_evidence_count": entry["unmatched_evidence_count"],
     }
-    return _save(cache, result)
+    _save(cache, result)
+    entry_names = [e.get(spec.name_field) for e in result[spec.items_key] if e.get(spec.name_field)]
+    _remember_check(spec, workspace, sector, model, cache, [candidate.name] + entry_names)
+    return result
 
 
 # ─── The whole step ──────────────────────────────────────────────────────────────────────
@@ -788,9 +1033,14 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
                       listing_model: Optional[str] = None, max_candidates: int = MAX_CANDIDATES,
                       search_questions: bool = True, gap_round: bool = True,
                       extra_terms: Optional[list[str]] = None, use_cache: bool = True,
-                      reporter: Optional[Reporter] = None, search_budget: Optional[int] = None) -> dict:
+                      reporter: Optional[Reporter] = None, search_budget: Optional[int] = None,
+                      refresh_candidates: bool = False) -> dict:
     """Run web research for one sheet and write its extraction file. Returns counts, and
-    "thin" (themes with nothing verified) for the run summary and the workbook."""
+    "thin" (themes with nothing verified) for the run summary and the workbook.
+
+    The candidate list comes from the country's candidate cache when there is one (see
+    load_candidate_cache): only discovery results not listed before are listed, and only
+    search questions not asked before are asked. refresh_candidates asks everything again."""
     reporter = reporter or Reporter()
     model = model or fast_model()
     listing_model = listing_model or triage_model()
@@ -801,25 +1051,68 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
     started = time.time()
     label = spec.category
 
-    # 1. Candidates: the search questions run in parallel with the snippet listing.
+    # 1. Candidates: the country's saved list, plus what has not been asked or listed yet (the
+    # search questions run in parallel with the snippet listing).
+    cache = empty_candidate_cache(spec) if refresh_candidates else load_candidate_cache(spec, workspace, sector)
+    listed = set(cache["listed_urls"])
     rows = source_rows(workspace)
+    new_rows = [r for r in rows if r.get("url") not in listed]
+    to_ask = [g for g in spec.groups if g["key"] not in cache["questions"]] if search_questions else []
+    known = [_candidate_from_dict(d) for d in cache["candidates"]]
     job_reporter = current_reporter()
 
-    def in_job(fn, *args):
+    def in_job(fn, *args, **kwargs):
         with use_reporter(job_reporter):
-            return fn(*args)
+            return fn(*args, **kwargs)
 
+    newly_listed: set = set()
     with ThreadPoolExecutor(max_workers=len(spec.groups) + 1, thread_name_prefix="cand") as pool:
-        listing = pool.submit(in_job, candidates_from_sources, spec, rows, country, sector, listing_model, reporter)
-        questions = [pool.submit(in_job, candidates_from_search_question, spec, g, country, sector, model, reporter)
-                     for g in spec.groups] if search_questions else []
-        found = listing.result() + [c for q in questions for c in q.result()]
-    found += list(extra_candidates or [])
-    candidates = merge_candidates(spec, found, country)
+        listing = pool.submit(in_job, candidates_from_sources, spec, new_rows, country, sector, listing_model,
+                              reporter, listed=newly_listed)  # no new rows: no model call
+        questions = [(g, pool.submit(in_job, candidates_from_search_question, spec, g, country, sector, model, reporter))
+                     for g in to_ask]
+        fresh = listing.result()
+        for group, future in questions:
+            answer = future.result()
+            if answer is not None:
+                cache["questions"].append(group["key"])
+                fresh += answer
+    if known:
+        reporter.log(f"{label}: {len(known)} names from this country's candidate list "
+                     f"(saved {cache['created'][:10]}); {len(new_rows)} new search results listed, "
+                     f"{len(to_ask)} search questions asked")
+    else:
+        reporter.log(f"{label}: {len(new_rows)} search results listed, {len(to_ask)} search questions asked")
+
+    # Screen only names not screened before; names left out before stay out (seeds never are).
+    known_keys = set().union(*(spec.keys(c.name, country) for c in known)) if known else set()
+    out_keys = {k: why for name, why in cache["screened_out"].items() for k in spec.keys(name, country)}
+    found_now = merge_candidates(spec, fresh + list(extra_candidates or []), country)
+    seen_before = [c for c in found_now if spec.keys(c.name, country) & known_keys]
+    new_names, again_out = [], []
+    for c in found_now:
+        if spec.keys(c.name, country) & known_keys:
+            continue
+        why = next((out_keys[k] for k in sorted(spec.keys(c.name, country)) if k in out_keys), None)
+        if why and "seed" not in c.origins:
+            again_out.append((c, why))
+        else:
+            new_names.append(c)
+    kept_new, screened_out = screen_candidates(spec, new_names, country, sector, listing_model, reporter) \
+        if new_names else ([], [])
+    candidates = merge_candidates(spec, known + seen_before + kept_new, country)
+
+    cache["listed_urls"] = sorted(listed | newly_listed)
+    cache["screened_out"].update({c.name: why for c, why in screened_out})
+    cache["candidates"] = [_candidate_to_dict(c) for c in candidates if c.origins - HANDED_OVER]
+    save_candidate_cache(spec, workspace, sector, cache)
+
     reporter.add("web_candidates", len(candidates))
-    reporter.log(f"{label}: {len(candidates)} candidates ({len(rows)} search results listed"
-                 + (f", {len(spec.groups)} search questions" if search_questions else "")
-                 + (f", {len(extra_candidates)} handed over" if extra_candidates else "") + ")")
+    reporter.log(f"{label}: {len(candidates)} candidates"
+                 + (f" ({len(extra_candidates)} handed over)" if extra_candidates else ""))
+    _log_screened(label, screened_out, reporter)
+    if again_out:
+        reporter.log(f"{label}: {len(again_out)} names left out again (screened out in an earlier run)")
     if len(candidates) > max_candidates:
         reporter.log(f"{label}: checking the {max_candidates} best supported; "
                      f"{len(candidates) - max_candidates} left for a later run")
@@ -861,11 +1154,19 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
             except Exception as error:
                 reporter.failure(f"gap search: {group['label']}", f"{type(error).__name__}: {error}")
         known = set().union(*(spec.keys(c.name, country) for c in candidates)) if candidates else set()
-        new = [c for c in merge_candidates(spec, candidates_from_sources(spec, gap_rows, country, sector,
-                                                                          listing_model, reporter), country)
+        gap_listed: set = set()
+        gap_rows = [r for r in gap_rows if r["url"] not in set(cache["listed_urls"])]
+        new = [c for c in merge_candidates(spec, candidates_from_sources(spec, gap_rows, country, sector, listing_model,
+                                                                          reporter, listed=gap_listed), country)
                if not spec.keys(c.name, country) & known]
         for c in new:
             c.origins.add("gap round")
+        new, gap_screened = screen_candidates(spec, new, country, sector, listing_model, reporter) if new else ([], [])
+        _log_screened(f"{label} gap round", gap_screened, reporter)
+        cache["listed_urls"] = sorted(set(cache["listed_urls"]) | gap_listed)
+        cache["screened_out"].update({c.name: why for c, why in gap_screened})
+        cache["candidates"] += [_candidate_to_dict(c) for c in new]
+        save_candidate_cache(spec, workspace, sector, cache)
         room = max(0, max_candidates + GAP_EXTRA - len(candidates))
         if new and room:
             reporter.log(f"{label}: gap round checking {min(len(new), room)} new names")

@@ -119,6 +119,7 @@ class ResearchParams:
     method: str = "web"             # "web": find candidates, verify each on its pages | "documents": read documents
     max_web_candidates: int = web_research.MAX_CANDIDATES  # web: candidates checked per sheet and run
     recent_years: int = research_projects.RECENT_YEARS     # projects that ended earlier are left out
+    refresh_candidates: bool = False  # web: ask the search questions again instead of reusing the country's list
 
     def __post_init__(self) -> None:
         self.country = canonical_country(self.country)
@@ -194,11 +195,14 @@ def _web(params: ResearchParams, category: str) -> bool:
 # Organizations and Projects steps found.
 WEB_STEPS = {
     "Organizations": ("web_organizations", lambda ws, p, terms, rep: research_organizations.research_organizations(
-        ws, p.sector, p.seed_orgs, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+        ws, p.sector, p.seed_orgs, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep,
+        refresh_candidates=p.refresh_candidates)),
     "Projects": ("web_projects", lambda ws, p, terms, rep: research_projects.research_projects(
-        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep,
+        refresh_candidates=p.refresh_candidates)),
     "Digital": ("web_digital", lambda ws, p, terms, rep: research_digital.research_digital(
-        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep,
+        refresh_candidates=p.refresh_candidates)),
 }
 
 
@@ -423,6 +427,8 @@ def main() -> None:
     p.add_argument("--method", default="web", choices=["web", "documents"],
                    help="web: find candidates and verify each on its pages (default); documents: read documents")
     p.add_argument("--session", help="session workspace id (default: the country folder itself)")
+    p.add_argument("--refresh-candidates", action="store_true",
+                   help="web research: ask the search questions again instead of reusing the country's candidate list")
     args = p.parse_args()
 
     params = ResearchParams(
@@ -432,7 +438,8 @@ def main() -> None:
         download_pdfs=args.download_pdfs,
         seed_orgs=[o.strip() for o in args.seed_orgs.split(",") if o.strip()],
         instructions=args.instructions, workers=args.workers, triage_model=args.triage_model,
-        skip_discovery=args.skip_discovery, method=args.method)
+        skip_discovery=args.skip_discovery, method=args.method,
+        refresh_candidates=args.refresh_candidates)
     workspace = (Workspace.for_session(args.country, args.session) if args.session
                  else Workspace.for_country(args.country))
     summary = run_research(params, workspace)
