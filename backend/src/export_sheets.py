@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` impo
 import merge_digital
 import merge_organizations
 import merge_projects
+import web_research
 from common.paths import Workspace, country_dir, merged_dir, show
 
 # sheet name, merged file, row builder, column order, name field
@@ -48,6 +49,7 @@ WIDE = {"Used in", "Error", "Title", "Manual changes", "What they do (focus area
 LINKS = {"Sources", "Source", "Website"}
 HEADER_FILL = PatternFill("solid", fgColor="2F5D3A")  # dark green, like the research sheets
 HEADER_FONT = Font(bold=True, color="FFFFFF")
+WARNING_FONT = Font(bold=True, color="C00000")
 TOP_WRAP = Alignment(vertical="top", wrap_text=True)
 MAX_CELL = 32_000  # Excel's limit is 32,767 characters
 
@@ -74,6 +76,8 @@ def add_table(wb: Workbook, title: str, columns: list[str], rows: list[dict], fr
         for cell in ws[letter][1:]:
             cell.alignment = TOP_WRAP
             text = str(cell.value or "")
+            if column == "Verification" and text == merge_organizations.STATUS_LABELS[merge_organizations.REQUIRES_VERIFICATION]:
+                cell.font = WARNING_FONT  # red, so unconfirmed rows stand out
             if column in LINKS:  # link a cell holding one URL ("[1] https://..." counts)
                 url = text.split("] ", 1)[-1].strip()
                 if url.startswith("http") and "\n" not in text and " " not in url:
@@ -194,11 +198,11 @@ def documents_in(workspace: Workspace) -> list[dict]:
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             docs += data if isinstance(data, list) else [data]
-    return docs
+    return [d for d in docs if d.get("source_url")]  # web research results with no page have none
 
 
 def build_workbook(records_by_sheet: dict[str, list[dict]], title: str,
-                   documents: Optional[list[dict]] = None) -> tuple[Workbook, dict]:
+                   documents: Optional[list[dict]] = None, notes: Optional[list[str]] = None) -> tuple[Workbook, dict]:
     """Build the research workbook from merged records, e.g. {"Organizations": [...]}.
 
     Sheets with no entry in records_by_sheet are left out. The command line passes the
@@ -237,12 +241,15 @@ def build_workbook(records_by_sheet: dict[str, list[dict]], title: str,
         f"{title} research, exported {date.today().isoformat()}",
         "; ".join(f"{sheet}: {n} rows" for sheet, n in counts.items()),
         "",
-        "Every row is machine-extracted and marked needs_review until a person has checked it.",
+        "Every row is machine-extracted. Organizations found by web research are marked Verified when a quote "
+        "naming them was found on a page about this country; REQUIRES VERIFICATION (red) means the pages "
+        "suggested it but did not prove it. Rows read from documents are marked needs_review.",
         "[1], [2] ... refer to the numbered URLs in that row's Sources column.",
         'Values that differ between sources are all kept, e.g. "2030 [1] | 2029-12 [2]", and listed in Conflicts.',
         "Status is shown with the date it refers to, latest first.",
         "Evidence lists the exact quote behind each fact; Quotes not found counts quotes that could not be "
         "matched to the source text and should be checked by hand.",
+        *(["", "Coverage (what was searched for but not found):"] + list(notes) if notes else []),
     ]:
         about.append([line])
     about.column_dimensions["A"].width = 120
@@ -266,7 +273,8 @@ def export_workbook(workspace: Workspace, output: Optional[Path] = None) -> tupl
     if not records:
         raise ValueError("Nothing to export: run the merge step first.")
     output = output or workspace.workbook
-    wb, counts = build_workbook(records, workspace.country, documents_in(workspace))
+    wb, counts = build_workbook(records, workspace.country, documents_in(workspace),
+                                web_research.coverage_notes(workspace))
     output.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output)
     return output, counts

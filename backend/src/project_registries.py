@@ -176,7 +176,8 @@ def _result(url: str, title: str, registry: str, project: dict) -> dict:
     return {"source_url": url, "document_title": f"{registry}: {title}", "document_kind": REGISTRY_KIND,
             "registry": registry, "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "projects": [{**project, "unmatched_evidence_count": 0, "unsupported_evidence_count": 0,
-                          "verification_status": "needs_review"}],
+                          # A donor's own published record, with its link: as good as a quote.
+                          "verification_status": "verified"}],
             "unmatched_evidence_count": 0}
 
 
@@ -375,11 +376,19 @@ def iati_result(record: dict, sector: str, terms: list[str]) -> Optional[dict]:
 # ─── Step for the pipeline ───────────────────────────────────────────────────────────────
 
 
+def ended_before(project: dict, since_year: Optional[int]) -> bool:
+    """True if the project's end (or closing) date is before since_year. Projects with no end
+    date are kept: they are usually ongoing or pipeline."""
+    end = project.get("end_date") or ""
+    return bool(since_year and end[:4].isdigit() and int(end[:4]) < since_year)
+
+
 def fetch_registry_projects(workspace: Workspace, sector: str, extra_terms: Optional[list[str]] = None,
-                            log: Callable[[str], None] = print) -> dict:
+                            log: Callable[[str], None] = print, since_year: Optional[int] = None) -> dict:
     """Query every available registry and store the projects in the workspace's projects
     extraction file (replacing earlier registry results). One registry failing never stops
-    the others or the run. Returns {"World Bank": n, "IATI": n or a reason, ...}."""
+    the others or the run. since_year: leave out projects that ended before it.
+    Returns {"World Bank": n, "IATI": n or a reason, ...}."""
     code = country_code(workspace.country)
     if not code:
         log(f"Registries: '{workspace.country}' isn't a country name the World Bank list recognizes; skipped")
@@ -401,6 +410,10 @@ def fetch_registry_projects(workspace: Workspace, sector: str, extra_terms: Opti
             log(f"Registries: {name} unavailable ({error}); continuing without it")
             counts[name] = f"failed: {error}"
             continue
+        old = [r for r in results if ended_before(r["projects"][0], since_year)]
+        if old:
+            log(f"Registries: {name}: {len(old)} projects ended before {since_year}; left out")
+            results = [r for r in results if r not in old]
         direct = sum(1 for r in results if r["projects"][0]["relevance"] == "direct")
         log(f"Registries: {name}: {len(results)} {sector.lower()} projects ({direct} direct)")
         counts[name] = len(results)

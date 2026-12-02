@@ -7,6 +7,11 @@ The steps are the existing scripts, called as functions:
     1 discover   source_discovery.discover_sources   (SerpAPI, cached)
     1.5 triage   source_triage.triage_sources        (Gemini scores title + snippet)
     1.8 registries project_registries.fetch_registry_projects (Projects only; official APIs, no Gemini)
+    1.9 web      research_organizations / research_projects / research_digital (method="web",
+                 the default): candidates from search results and search questions, each checked
+                 on its own pages with a fast model (web_research.py). Organizations, then
+                 Projects, then Digital, which also checks tools the other two found.
+                 method="documents" reads documents in step 2 instead.
     - download   source_discovery.download_pdfs      (only PDFs triage picked, if asked)
     2 extract    read_document.run_extractions       (Gemini reads documents, quotes checked)
     3 merge      merge_*.run_merge                   (one row per entity, no Gemini)
@@ -53,6 +58,10 @@ import merge_organizations
 import merge_projects
 import project_registries
 import read_document
+import web_research
+import research_digital
+import research_organizations
+import research_projects
 import source_discovery
 import source_triage
 
@@ -71,6 +80,9 @@ STEPS = [
     ("discover", "Discovering sources"),
     ("triage", "Filtering and ranking sources"),
     ("registries", "Checking donor project registries"),
+    ("web_organizations", "Researching and verifying organizations"),
+    ("web_projects", "Researching and verifying projects"),
+    ("web_digital", "Researching and verifying digital systems"),
     ("download", "Downloading documents"),
     ("extract", "Reading documents and extracting information"),
     ("verify", "Verifying evidence"),
@@ -104,6 +116,9 @@ class ResearchParams:
     export: bool = True             # the app exports from its own (edited) tables instead
     include_indirect: bool = False  # keep indirectly related entities (flagged) in the tables
     use_registries: bool = True     # Projects: also take projects from World Bank / IATI registries
+    method: str = "web"             # "web": find candidates, verify each on its pages | "documents": read documents
+    max_web_candidates: int = web_research.MAX_CANDIDATES  # web: candidates checked per sheet and run
+    recent_years: int = research_projects.RECENT_YEARS     # projects that ended earlier are left out
 
     def __post_init__(self) -> None:
         self.country = canonical_country(self.country)
@@ -111,6 +126,8 @@ class ResearchParams:
         unknown = [c for c in self.categories if c not in CATEGORIES]
         if unknown or not self.categories:
             raise ValueError(f"Choose categories from {', '.join(CATEGORIES)}")
+        if self.method not in ("web", "documents"):
+            raise ValueError('method must be "web" or "documents"')
         if self.target_entries < 1 or self.max_sources < 1:
             raise ValueError("target_entries and max_sources must be at least 1")
         self.categories = [c for c in ORDER if c in self.categories]
@@ -168,6 +185,23 @@ def run_research(params: ResearchParams, workspace: Workspace,
     return summary
 
 
+def _web(params: ResearchParams, category: str) -> bool:
+    """True when categories are researched on the web (step 1.9), not by reading documents."""
+    return params.method == "web"
+
+
+# Web research per sheet: (step key, run function). Order matters: Digital uses what the
+# Organizations and Projects steps found.
+WEB_STEPS = {
+    "Organizations": ("web_organizations", lambda ws, p, terms, rep: research_organizations.research_organizations(
+        ws, p.sector, p.seed_orgs, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+    "Projects": ("web_projects", lambda ws, p, terms, rep: research_projects.research_projects(
+        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+    "Digital": ("web_digital", lambda ws, p, terms, rep: research_digital.research_digital(
+        ws, p.sector, max_candidates=p.max_web_candidates, extra_terms=terms, reporter=rep)),
+}
+
+
 def _local_terms(profile: dict) -> list[str]:
     """Sector words in the country's own languages (from the profile), so page selection
     also keeps relevant pages of documents not written in English."""
@@ -192,6 +226,9 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
 
     # 1. Discover.
     reporter.step("discover", LABELS["discover"])
+    # Web research finds most candidates with its own search questions and reads their pages,
+    # so discovery only needs a quick first list there (fewer SerpAPI searches).
+    discovery_mode = "quick" if params.method == "web" and params.mode == "standard" else params.mode
     for category in cats:
         if reporter.cancelled():
             return summary
@@ -200,7 +237,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
             continue
         try:
             rows = source_discovery.discover_sources(
-                workspace, params.sector, category, params.mode,
+                workspace, params.sector, category, discovery_mode,
                 seed_orgs=params.seed_orgs if category == "Organizations" else None,
                 extra_queries=params.extra_queries, use_cache=params.use_search_cache)
         except Exception as error:
@@ -210,12 +247,13 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         summary["categories"][category]["sources"] = len(rows)
         reporter.log(f"{category}: {len(rows)} sources in the list")
 
-    # 1.5 Triage.
+    # 1.5 Triage. Organizations by web research don't need it: every search result's
+    # title and snippet is scanned for names, and each name gets its own search.
     reporter.step("triage", LABELS["triage"])
     for category in cats:
         if reporter.cancelled():
             return summary
-        if not workspace.sources_csv(category).exists():
+        if not workspace.sources_csv(category).exists() or _web(params, category):
             continue
         try:
             ranked, calls = source_triage.triage_sources(
@@ -239,11 +277,25 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         reporter.step("registries", LABELS["registries"])
         try:
             counts = project_registries.fetch_registry_projects(
-                workspace, params.sector, _local_terms(profile), log=reporter.log)
+                workspace, params.sector, _local_terms(profile), log=reporter.log,
+                since_year=research_projects.cutoff_year(params.recent_years))
             summary["categories"]["Projects"]["registries"] = counts
             reporter.add("registry_projects", sum(n for n in counts.values() if isinstance(n, int)))
         except Exception as error:  # registries are a bonus; never stop the run
             reporter.failure("project registries", f"{type(error).__name__}: {error}")
+
+    # 1.9 Web research (replaces reading documents), one sheet after another.
+    for category in (cats if params.method == "web" else []):
+        if reporter.cancelled():
+            return summary
+        key, run = WEB_STEPS[category]
+        reporter.step(key, LABELS[key])
+        try:
+            counts = run(workspace, params, _local_terms(profile), reporter)
+            summary["categories"][category].update(counts)
+            reporter.add("entities_extracted", counts["verified"] + counts["requires_verification"])
+        except Exception as error:
+            reporter.failure(f"{category} web research", f"{type(error).__name__}: {error}")
 
     # Download: only PDFs among the sources step 2 will actually read this run.
     reporter.step("download", LABELS["download"])
@@ -251,7 +303,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         reporter.log("Not downloading (PDFs are read in memory; turn on Download PDFs to keep copies)")
     else:
         for category in cats:
-            if not workspace.source_list(category).exists():
+            if not workspace.source_list(category).exists() or _web(params, category):
                 continue
             rows = _sources_to_read(workspace, category, params.max_sources)
             before = {r["url"]: r.get("local_path") for r in rows}
@@ -273,6 +325,8 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         return summary
     runs, counters, targets = [], {}, {}
     for category in cats:
+        if _web(params, category):
+            continue  # done in step 1.9
         if not workspace.source_list(category).exists():
             reporter.log(f"{category}: no source list; skipping")
             continue
@@ -327,7 +381,7 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
     # 3. Merge.
     reporter.step("merge", LABELS["merge"])
     merges = {"Organizations": merge_organizations.run_merge, "Projects": merge_projects.run_merge,
-              "Digital": merge_digital.run_merge}
+              "Digital": research_digital.run_merge if params.method == "web" else merge_digital.run_merge}
     for category in cats:
         try:
             records, left_out = merges[category](workspace, include_indirect=params.include_indirect)
@@ -366,6 +420,8 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--triage-model", help="model for triage (default: GEMINI_MODEL)")
     p.add_argument("--skip-discovery", action="store_true", help="reuse the existing source lists")
+    p.add_argument("--method", default="web", choices=["web", "documents"],
+                   help="web: find candidates and verify each on its pages (default); documents: read documents")
     p.add_argument("--session", help="session workspace id (default: the country folder itself)")
     args = p.parse_args()
 
@@ -376,7 +432,7 @@ def main() -> None:
         download_pdfs=args.download_pdfs,
         seed_orgs=[o.strip() for o in args.seed_orgs.split(",") if o.strip()],
         instructions=args.instructions, workers=args.workers, triage_model=args.triage_model,
-        skip_discovery=args.skip_discovery)
+        skip_discovery=args.skip_discovery, method=args.method)
     workspace = (Workspace.for_session(args.country, args.session) if args.session
                  else Workspace.for_country(args.country))
     summary = run_research(params, workspace)

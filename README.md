@@ -69,6 +69,7 @@ Put the service-account key in `credentials/` and point `GOOGLE_APPLICATION_CRED
 to a model your Vertex project can use. Optional settings:
 
 - `GEMINI_TRIAGE_MODEL` (default `gemini-3.1-flash-lite`, falls back to `GEMINI_MODEL`): triage only
+- `GEMINI_FAST_MODEL` (default `gemini-3-flash-preview`): web research, which checks every organization, project and digital tool on its own pages (`src/web_research.py`; one call per candidate, at most 80 candidates per sheet and run)
   reads titles and snippets, so a flash-lite model is enough and far cheaper.
 - `GEMINI_THINKING_BUDGET`: caps hidden reasoning tokens per extraction call. Unset by default: in
   a test on a 34-page project document a cap of 1024 saved 25% of tokens but found 20 instead of 27
@@ -78,6 +79,7 @@ to a model your Vertex project can use. Optional settings:
   jobs, documents and chunks. Rate-limit responses (429) are retried with backoff; lower this if
   runs log many of them.
 - `SERPAPI_MAX_CONCURRENT` (default 4): searches run at once during discovery (speed only).
+- `WEB_SEARCHES_PER_SHEET` (default 25; 0 = none): most new SerpAPI searches web research runs per sheet. Each candidate is read first from free pages (discovery pages that name it, its own website and its country and contact pages, the page a search question cited); it is searched only if none of those shows it in the country. Cached searches are free. With web research, discovery runs in quick mode unless another mode than standard is chosen. A new country uses roughly 30 discovery searches plus at most 25 per sheet; a repeat run mostly reads the cache.
 - `IATI_API_KEY`: a free IATI Datastore v3 key (https://developer.iatistandard.org/). With it,
   Projects research also takes projects from the IATI registry (ADB, IFAD, FAO, UNDP and most
   donors publish there). Without it, only the World Bank registry is used.

@@ -44,23 +44,42 @@ def _is_acronym(text: str) -> bool:
     return 2 <= len(letters) <= 10 and letters.isupper()
 
 
+def _is_short_name(text: str) -> bool:
+    """A one-word mixed-case short name in brackets, like "CelAgrid" or "iDE" (two or more
+    capitals, so ordinary words like "(Cambodia)" don't count)."""
+    word = text.strip()
+    return (" " not in word and 3 <= len(word) <= 12 and word.isalnum()
+            and sum(c.isupper() for c in word) >= 2)
+
+
 OFFICE_WORDS = re.compile(r"\b(country|office|mission|representation|delegation|team)\b", re.I)
 
 
-def name_keys(name: str) -> set[str]:
+COMPANY_SUFFIX = re.compile(r"[\s,]+(co\.?,?\s*ltd\.?|company\s+limited|limited|ltd\.?|inc\.?|plc|llc|"
+                            r"corporation|corp\.?|co\.?)$", re.I)
+
+
+def name_keys(name: str, country: Optional[str] = None) -> set[str]:
     """Every key an organization can be recognized by.
 
     "Ministry of Agriculture, Forestry and Fisheries (MAFF)" gives the full name and "maff";
     "The World Bank" gives "worldbank"; "MAFF" on its own gives "maff". Two entries that
     share any key are treated as the same organization.
+    A company suffix doesn't count ("CamCow Co., Ltd." = "CamCow"). With country given, the
+    country's name doesn't either ("Heifer International Cambodia" = "Heifer International").
     """
     keys = set()
     full = re.sub(r"\s*\(([^)]*)\)", "", name).strip()      # name without "(...)"
     full = re.sub(r"^the\s+", "", full, flags=re.I)          # drop a leading "The"
     if full:
         keys.add(_normalize(full))
-    for inside in re.findall(r"\(([^)]*)\)", name):          # "(MAFF)"
-        if _is_acronym(inside):
+        bare = COMPANY_SUFFIX.sub("", full).strip()
+        if country:
+            bare = re.sub(rf"\b(in\s+)?{re.escape(country)}\b", " ", bare, flags=re.I).strip(" ,-")
+        if len(_normalize(bare)) >= 3 and _normalize(bare) != _normalize(full):
+            keys.add(_normalize(bare))
+    for inside in re.findall(r"\(([^)]*)\)", name):          # "(MAFF)", "(CelAgrid)"
+        if _is_acronym(inside) or _is_short_name(inside):
             keys.add(_normalize(inside))
     # A leading acronym names the parent body: "FAO Cambodia Country Office" -> "fao",
     # "ADB Cambodia Resident Mission" -> "adb". Only when what follows is an office or
@@ -155,11 +174,27 @@ def merge_group(group: list[dict]) -> dict:
             for field in ("email", "phone", "website")
         },
         "contact_people": list(people.values()),
-        "sources": _distinct([e["source_url"] for e in group]),
+        # Web research cites several pages per organization: their evidence links count too.
+        "sources": _distinct([e["source_url"] for e in group]
+                             + [item.get("source_url") for e in group for item in e["evidence"]]),
         "evidence": evidence,
         "unmatched_evidence_count": sum(e.get("unmatched_evidence_count", 0) for e in group),
-        "verification_status": "needs_review",
+        "verification_status": merge_status([e.get("verification_status") for e in group]),
     }
+
+
+VERIFIED, REQUIRES_VERIFICATION = "verified", "requires_verification"
+STATUS_LABELS = {VERIFIED: "Verified", REQUIRES_VERIFICATION: "REQUIRES VERIFICATION"}
+
+
+def merge_status(statuses: list) -> str:
+    """Verified if any source verified it (web research), else requires verification if web
+    research could not, else the document-reading default "needs_review"."""
+    if VERIFIED in statuses:
+        return VERIFIED
+    if REQUIRES_VERIFICATION in statuses:
+        return REQUIRES_VERIFICATION
+    return "needs_review"
 
 
 # ─── Reading and writing ─────────────────────────────────────────────────────────────────
@@ -181,10 +216,13 @@ def entries_from(data) -> list[dict]:
     return entries
 
 
-def merge_organizations(documents: list[dict], include_indirect: bool = False) -> tuple[list[dict], list[dict]]:
+def merge_organizations(documents: list[dict], include_indirect: bool = False,
+                        country: Optional[str] = None) -> tuple[list[dict], list[dict]]:
     """Step 2 results -> (organizations, left_out). No files, no Gemini: cheap enough to run
-    after every source to count how many organizations have been found so far."""
-    organizations = [merge_group(g) for g in group_entries(entries_from(documents))]
+    after every source to count how many organizations have been found so far.
+    country: also match names that differ only by the country's name (see name_keys)."""
+    keys = (lambda entry: name_keys(entry["organization_name"], country)) if country else None
+    organizations = [merge_group(g) for g in group_entries(entries_from(documents), keys)]
     organizations.sort(key=lambda o: (-len(o["sources"]), o["organization_name"].lower()))
     if include_indirect:
         return organizations, []
@@ -203,7 +241,7 @@ def run_merge(workspace: Workspace, include_indirect: bool = False) -> tuple[lis
     """Step 3 for a workspace: merge its organization extractions and save JSON + CSV."""
     path = workspace.extractions_file("Organizations")
     documents = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    organizations, left_out = merge_organizations(documents, include_indirect)
+    organizations, left_out = merge_organizations(documents, include_indirect, workspace.country)
     save_merged(organizations, workspace.merged_json("Organizations"), workspace.merged_csv("Organizations"), write_csv)
     return organizations, left_out
 
@@ -235,7 +273,7 @@ def table_rows(organizations: list[dict]) -> list[dict]:
             "Relevance": o["relevance"],
             "Evidence count": len(o["evidence"]),
             "Quotes not found": o["unmatched_evidence_count"],
-            "Verification": o["verification_status"],
+            "Verification": STATUS_LABELS.get(o["verification_status"], o["verification_status"]),
         })
     return rows
 

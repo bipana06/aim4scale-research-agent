@@ -127,7 +127,7 @@ export default function ResultsTable({ sessionId, category, version, researched,
                       const value = cellText(row.values[column]);
                       return (
                         <td key={column}
-                            className={(readOnly.has(column) ? "ro " : "editable ") + (edited ? "edited" : "")}
+                            className={(readOnly.has(column) ? "ro " : "editable ") + (edited ? "edited " : "") + (value === "REQUIRES VERIFICATION" ? "requires-verification" : "")}
                             title={edited ? `Extracted value: ${cellText(row.edited[column]) || "(empty)"}` : undefined}
                             onClick={() => !readOnly.has(column) && !row.deleted && !isEditing && setEditing({ row: row.id, column, value })}>
                           {isEditing ? (

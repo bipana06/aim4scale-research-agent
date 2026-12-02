@@ -148,6 +148,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .grid td.editable:hover { background: #fafbfa; }
 .grid td.ro { background: #fafafa; color: var(--muted); }
 .grid td.edited { background: var(--edited); }
+.grid td.requires-verification { color: var(--bad); font-weight: 600; }
 .grid tr.manual td { background: var(--manual); }
 .grid tr.manual td.edited { background: var(--manual); }
 .grid tr.deleted td { opacity: .45; text-decoration: line-through; }

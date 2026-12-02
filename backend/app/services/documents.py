@@ -53,6 +53,8 @@ def list_documents(session: dict) -> list[dict]:
                     if row.get("retrieval_error"):
                         doc["error"] = row["retrieval_error"]
         for result in load_results(ws.extractions_file(category)):
+            if not result.get("source_url"):
+                continue  # web research found no page for this organization: no document to list
             doc = docs.setdefault(result["source_url"], {"url": result["source_url"], "title": "", "categories": [category],
                                                          "to_read": True, **_file_info(None)})
             doc["status"] = ("blocked" if result.get("blocked") else "failed") if "error" in result else "read"

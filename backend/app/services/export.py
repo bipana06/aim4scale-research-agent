@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import export_sheets
+import web_research
 from app.services import records
 from app.services.sessions import workspace
 
@@ -19,7 +20,8 @@ def export_session(session: dict) -> tuple[Path, dict]:
         rows = records.structured_records(session["id"], category)
         if rows or category in session["categories"]:
             by_sheet[category] = rows
-    wb, counts = export_sheets.build_workbook(by_sheet, session["country"], export_sheets.documents_in(ws))
+    wb, counts = export_sheets.build_workbook(by_sheet, session["country"], export_sheets.documents_in(ws),
+                                              web_research.coverage_notes(ws))
     output = ws.workbook
     output.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output)

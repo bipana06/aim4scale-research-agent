@@ -55,8 +55,24 @@ def _cache_path(params: dict) -> str:
     return os.path.join(SEARCH_CACHE, key + ".json")
 
 
+class SearchUnavailable(RuntimeError):
+    """SerpAPI refuses all searches: out of credits, rate-limited, or the key is invalid.
+    Callers that ask for it (raise_unavailable=True) stop instead of carrying on without
+    search results."""
+
+
+OUT_OF_CREDIT = ("run out of searches", "invalid api key", "your account")
+
+
+def _redact(error, params: dict) -> str:
+    """An error message without the API key (requests puts the full URL, key included, in it)."""
+    text = str(error)
+    key = params.get("api_key")
+    return text.replace(key, "***") if key else text
+
+
 def _search_page(params: dict, session: requests.Session,
-                 retries: int, use_cache: bool):
+                 retries: int, use_cache: bool, raise_unavailable: bool = False):
     path = _cache_path(params)
     if use_cache and os.path.exists(path):
         _count("cache_hits")
@@ -67,10 +83,14 @@ def _search_page(params: dict, session: requests.Session,
         try:
             _count("api_calls")
             r = session.get(SERPAPI_URL, params=params, timeout=60)
+            if raise_unavailable and r.status_code in (401, 403):
+                raise SearchUnavailable(f"SerpAPI refused the search (HTTP {r.status_code}): check SERPAPI_API_KEY")
             if r.status_code in (400, 401, 403):
                 r.raise_for_status()
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt == retries:
+                    if raise_unavailable and r.status_code == 429:
+                        raise SearchUnavailable("SerpAPI: too many requests or out of searches (HTTP 429)")
                     r.raise_for_status()
                 try:
                     wait = float(r.headers.get("Retry-After"))
@@ -85,32 +105,46 @@ def _search_page(params: dict, session: requests.Session,
                 # "no results" is a valid empty answer, not a failure
                 if "hasn't returned any results" in data["error"]:
                     return []
+                if raise_unavailable and any(w in data["error"].lower() for w in OUT_OF_CREDIT):
+                    raise SearchUnavailable(f"SerpAPI: {data['error']}")
                 raise RuntimeError(data["error"])
             results = data.get("organic_results", [])
             _write_atomic(path, results)
             return results
+        except SearchUnavailable:
+            raise
         except requests.RequestException as error:
             if attempt == retries:
-                print(f"  ! Search failed: {error}", file=sys.stderr)
+                print(f"  ! Search failed: {_redact(error, params)}", file=sys.stderr)
                 return []
             time.sleep(2 ** attempt)
         except (ValueError, RuntimeError) as error:
-            print(f"  ! API error: {error}", file=sys.stderr)
+            print(f"  ! API error: {_redact(error, params)}", file=sys.stderr)
             return []
     return []
+
+
+def is_cached(query: str, max_results: int = 10, language: str = "en") -> bool:
+    """True if serpapi_search(query, ...) would be answered from the cache (costs no search)."""
+    params = {"engine": "google", "q": query, "num": min(10, max_results), "start": 0, "hl": language}
+    return os.path.exists(_cache_path(params))
 
 
 def serpapi_search(query: str, api_key: str, session: requests.Session,
                    max_results: int = 10, language: str = "en",
                    retries: int = 3, use_cache: bool = True,
-                   page_size: int = 10) -> list[dict]:
-    """Search Google via SerpAPI, paginating with `start` for >10 results."""
+                   page_size: int = 10, raise_unavailable: bool = False) -> list[dict]:
+    """Search Google via SerpAPI, paginating with `start` for >10 results.
+
+    A failed search returns [] (discovery carries on with the other queries). With
+    raise_unavailable, a refused key or exhausted credits raise SearchUnavailable instead,
+    so a caller can stop rather than continue without results."""
     results = []
     for start in range(0, max_results, page_size):
         n = min(page_size, max_results - start)
         params = {"engine": "google", "q": query, "api_key": api_key,
                   "num": n, "start": start, "hl": language}
-        page = _search_page(params, session, retries, use_cache)
+        page = _search_page(params, session, retries, use_cache, raise_unavailable)
         for i, item in enumerate(page):
             item["position"] = start + i + 1  # overall rank, not per page
         results.extend(page)

@@ -35,6 +35,21 @@ def no_registry_network(monkeypatch):
     monkeypatch.setattr(project_registries, "_get_json", offline)
 
 
+@pytest.fixture(autouse=True)
+def no_web_research_network(monkeypatch):
+    """Web research (Organizations) never searches or calls Gemini in tests: by default it
+    finds no candidates. Tests of it install their own fakes (test_research_organizations)."""
+    import research_digital
+    import web_research
+
+    monkeypatch.setattr(web_research, "candidates_from_sources", lambda *a, **k: [])
+    monkeypatch.setattr(web_research, "candidates_from_search_question", lambda *a, **k: [])
+    monkeypatch.setattr(web_research, "serpapi_search", lambda *a, **k: [])
+    monkeypatch.setattr(web_research, "is_cached", lambda *a, **k: False)  # ignore the real search cache
+    monkeypatch.setattr(research_digital, "from_organizations", lambda *a, **k: [])
+    monkeypatch.delenv("SERPAPI_API_KEY", raising=False)
+
+
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch):
     """Point every country folder at a temporary directory."""

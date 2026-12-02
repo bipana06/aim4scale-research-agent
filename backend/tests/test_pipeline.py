@@ -76,7 +76,7 @@ def test_full_run_stops_at_target_and_exports(fakes, monkeypatch):
     ws = Workspace.for_session("Testland", "s1")
     fakes.documents(ws, names)
     reporter = QuietReporter()
-    params = pipeline.ResearchParams(country="Testland", categories=["organizations"],
+    params = pipeline.ResearchParams(country="Testland", method="documents", categories=["organizations"],
                                      target_entries=2, workers=1)
     summary = pipeline.run_research(params, ws, reporter)
 
@@ -97,7 +97,7 @@ def test_expanding_research_only_pays_for_new_sources(fakes, monkeypatch):
     ws = Workspace.for_session("Testland", "s1")
     fakes.search_names = ["a", "b"]
     fakes.documents(ws, ["a", "b", "c"])
-    params = pipeline.ResearchParams(country="Testland", categories=["Organizations"], target_entries=10)
+    params = pipeline.ResearchParams(country="Testland", method="documents", categories=["Organizations"], target_entries=10)
     pipeline.run_research(params, ws, QuietReporter())
     assert fakes.gemini.calls == 2 and len(fakes.scored_urls) == 2
 
@@ -120,7 +120,7 @@ def test_download_only_picks_pdfs_that_will_be_read(fakes, monkeypatch):
     monkeypatch.setattr(source_discovery, "download_pdfs",
                         lambda rows, folder, country, max_downloads=20: downloaded.extend(r["url"] for r in rows))
     monkeypatch.setattr(pipeline.read_document, "run_extractions", lambda *a, **k: {})
-    params = pipeline.ResearchParams(country="Testland", download_pdfs=True)
+    params = pipeline.ResearchParams(country="Testland", method="documents", download_pdfs=True)
     pipeline.run_research(params, ws, QuietReporter())
     assert downloaded == ["https://example.org/a.pdf"]
 
@@ -153,7 +153,7 @@ def test_login_walled_sources_are_never_scored_or_read(fakes, monkeypatch):
                     normalized_url="https://www.facebook.com/x/posts/1", domain="facebook.com")
         return rows + [post], plan
     monkeypatch.setattr(source_discovery, "collect_sources", with_facebook)
-    pipeline.run_research(pipeline.ResearchParams(country="Testland"), ws, QuietReporter())
+    pipeline.run_research(pipeline.ResearchParams(country="Testland", method="documents"), ws, QuietReporter())
     assert fakes.scored_urls == ["https://example.org/a.pdf"]
     triaged = {r["url"]: r for r in json.loads(ws.triaged_csv("Organizations").with_suffix(".json").read_text())}
     assert triaged["https://www.facebook.com/x/posts/1"]["read"] == "no"

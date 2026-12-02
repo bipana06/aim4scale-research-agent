@@ -168,8 +168,11 @@ def _tokens(name: str) -> set[str]:
     return {w[:-1] if len(w) > 4 and w.endswith("s") else w for w in words if w not in SMALL_WORDS}
 
 
+COUNTRY: Optional[str] = None  # set by --country (or the auto workbook's name): "FAO Cambodia" = "FAO"
+
+
 def _pair_score(category: str, a: str, b: str) -> float:
-    if name_keys(a) & name_keys(b):
+    if name_keys(a, COUNTRY) & name_keys(b, COUNTRY):
         return 1.0
     # Digital tools: the merge step's own tool rules ("Chamka" = "Chamka App", "EWAR" =
     # "EWAR system", plurals and version marks ignored).
@@ -412,7 +415,11 @@ def main() -> None:
     parser.add_argument("--manual", required=True, type=Path, help="workbook researched by hand (the reference)")
     parser.add_argument("--sheet-map", default="", help='manual sheet names if not detected, e.g. "Organizations=Stakeholders;Projects=Investments"')
     parser.add_argument("--out", type=Path, help="also write the full comparison to this .xlsx")
+    parser.add_argument("--country", help="country researched (default: from the auto workbook's name, "
+                                          "e.g. Cambodia_research.xlsx)")
     args = parser.parse_args()
+    global COUNTRY
+    COUNTRY = args.country or args.auto.stem.split("_")[0] or None
     sheet_map = dict(part.split("=", 1) for part in args.sheet_map.split(";") if "=" in part)
     for path in (args.auto, args.manual):
         if not path.exists():

@@ -36,7 +36,7 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `common` imports work
 from common.paths import Workspace, extractions_dir, merged_dir, show
-from merge_organizations import _best_name, _distinct, _is_acronym, _most_common, _normalize, group_entries
+from merge_organizations import _best_name, _distinct, _is_acronym, _most_common, _normalize, group_entries, merge_status, STATUS_LABELS
 from merge_projects import _disagree, _field_values, cell, dates, sources_cell, status_cell  # shared
 
 CONFLICT_FIELDS = ["launch_date", "scale"]
@@ -191,10 +191,12 @@ def merge_group(group: list[dict]) -> dict:
             key=lambda s: s["as_of"] or "", reverse=True,
         ),
         "conflicts": [],
-        "sources": _distinct([e["source_url"] for e in group]),
+        # Web research cites several pages per entry: their evidence links count too.
+        "sources": _distinct([e["source_url"] for e in group]
+                             + [item.get("source_url") for e in group for item in e.get("evidence", [])]),
         "evidence": evidence,
         "unmatched_evidence_count": sum(e.get("unmatched_evidence_count", 0) for e in group),
-        "verification_status": "needs_review",
+        "verification_status": merge_status([e.get("verification_status") for e in group]),
     }
     for field in CONFLICT_FIELDS:
         values = _field_values(group, field)
@@ -280,7 +282,7 @@ def table_rows(tools: list[dict]) -> list[dict]:
             "Relevance": t["relevance"],
             "Evidence count": len(t["evidence"]),
             "Quotes not found": t["unmatched_evidence_count"],
-            "Verification": t["verification_status"],
+            "Verification": STATUS_LABELS.get(t["verification_status"], t["verification_status"]),
         })
     return rows
 
