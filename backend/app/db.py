@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role        TEXT NOT NULL,          -- user | assistant | system
     content     TEXT NOT NULL,
     job_id      TEXT,
+    data        TEXT,                   -- JSON: a chat answer's rows, a proposed task, its results
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
@@ -131,6 +132,9 @@ def init_db() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        if "data" not in columns:  # databases made before chat tasks
+            conn.execute("ALTER TABLE messages ADD COLUMN data TEXT")
 
 
 def to_dict(row: Optional[sqlite3.Row]) -> Optional[dict]:

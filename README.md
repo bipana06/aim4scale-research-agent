@@ -129,9 +129,17 @@ In the app:
   breadth "standard" runs a quick discovery in web research; "comprehensive" searches more.
   Target entries and the advanced options apply only to the document-reading method.
 - **Workspace**: live progress (steps, candidates checked, verified / need verification / left
-  out, pages opened, tokens, activity log), a research chat for follow-ups ("find more
-  government organizations": the message is searched for and new names are checked), and the
+  out, pages opened, tokens, activity log), the research chat (below), and the
   Organizations, Projects, Digital Systems and Sources tables.
+- **Research chat** (`app/services/assistant.py`): one AI call reads the message with the
+  session's rows and either
+  - answers from the rows ("which projects end in 2025?", "is ADB financing anything?",
+    "write an assessment of the projects"), citing each row with its links; what the rows
+    don't hold is said, never filled in; no searches;
+  - or proposes a task with its cost: *check* named organizations, projects or tools, or
+    *find more* of a kind (one Google-grounded question, then up to 10 new names checked).
+    Nothing runs until you click "Run it"; the results come back to the chat, and you add
+    them to the sheet or keep them in the chat only.
 - **Editable tables**: click a cell to edit; edits are kept when research is re-run, with the
   extracted value on hover and a revert button. Each row's quotes open under it; you can add
   rows and attach evidence. Deleted rows can be restored.
@@ -235,7 +243,7 @@ with `/api`. Grouped as in `app/routes.py`:
 | Group | Methods | What it covers |
 |---|---|---|
 | App | GET | Health check; form options (countries researched before, sectors, sheets, modes, defaults) |
-| Sessions and chat | GET, POST | Create a session and start its research; list history; one session with its latest job and row counts; read and send chat messages (a message starts follow-up research) |
+| Sessions and chat | GET, POST | Create a session and start its research; list history; one session with its latest job and row counts; read and send chat messages; run or decline a task the chat proposed; add its results to the sheet |
 | Jobs | GET, POST | Start follow-up research; list a session's jobs; job status with steps, counters, failures and log (polled every 2 s); cancel a job (results so far are kept) |
 | Research tables | GET, POST, PATCH, DELETE | Read a sheet; add a row; edit cells; revert a cell; attach evidence; delete and restore a row; a row's edit history |
 | Export and documents | GET, POST | Download the workbook from the current tables; list every source with its status; delete expired downloads |

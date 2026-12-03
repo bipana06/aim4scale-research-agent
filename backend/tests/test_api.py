@@ -94,25 +94,85 @@ def test_research_flow_edit_and_export(client):
     assert client.post(f"/api/records/{row['id']}/restore").json()["deleted"] is False
 
 
-def test_follow_up_message_starts_research_with_higher_target(client):
-    session, _ = new_session(client)
-    response = client.post(f"/api/sessions/{session['id']}/messages",
-                           json={"content": "find more government organizations", "additional_entries": 3})
-    assert response.status_code == 201, response.text
-    data = response.json()
-    assert data["message"]["content"] == "find more government organizations"
-    wait(client, data["job"]["id"])
-    params = client.pipeline_calls[-1]
-    assert params.instructions == "find more government organizations"
-    assert params.extra_queries == ["Testland Livestock find more government organizations"]
-    # Nothing was extracted by the fake pipeline, so "3 more" means a target of 3.
-    assert params.targets == {"Organizations": 3}
-    roles = [m["role"] for m in client.get(f"/api/sessions/{session['id']}/messages").json()]
-    assert roles == ["user", "system", "user", "system"]
+def _assistant_says(monkeypatch, **turn):
+    """The chat's Gemini call answers with this turn; returns the prompts it was sent."""
+    from app.services import assistant
+    prompts = []
 
-    # A plain note does not start research.
+    def fake(model, prompt, schema, thinking_budget=None):
+        prompts.append(prompt)
+        return assistant.ChatTurn(**turn)
+    monkeypatch.setattr(assistant.web_research, "_ask_structured", fake)
+    return prompts
+
+
+def test_chat_answers_from_the_sheet_citing_only_real_rows(client, monkeypatch):
+    session, _ = new_session(client)
+    prompts = _assistant_says(monkeypatch, action="answer", reply="Vet Aid vaccinates animals [O1]. Also [O9].")
+    response = client.post(f"/api/sessions/{session['id']}/messages", json={"content": "Who vaccinates?"})
+    assert response.status_code == 201, response.text
+    message = response.json()["message"]
+    assert response.json()["job"] is None and message["role"] == "assistant"
+    # The sheet's rows were in the prompt; only rows that exist are cited, with their links.
+    assert "[O1] Vet Aid" in prompts[0] and "Who vaccinates?" in prompts[0]
+    assert [(r["id"], r["name"], r["sources"]) for r in message["data"]["rows"]] == [("O1", "Vet Aid", ["https://a.org"])]
+    roles = [m["role"] for m in client.get(f"/api/sessions/{session['id']}/messages").json()]
+    assert roles[-2:] == ["user", "assistant"]
+
+    # A plain note gets no answer.
     note = client.post(f"/api/sessions/{session['id']}/messages", json={"content": "note", "start_research": False})
-    assert note.json()["job"] is None
+    assert note.json()["job"] is None and note.json()["message"]["role"] == "user"
+
+
+def test_chat_check_is_proposed_then_run_and_added_only_when_the_user_says(client, monkeypatch):
+    from app.services import assistant
+    session, _ = new_session(client)
+    _assistant_says(monkeypatch, action="check", reply="I'll check Heifer International.",
+                    sheet="Organizations", names=["Heifer International"])
+    asked = []
+
+    def fake_request(spec, workspace, sector, names=None, ask="", reporter=None, **kw):
+        asked.append(names)
+        entry = {**org("Heifer International", url="https://heifer.org/testland"), "verification_status": "verified"}
+        return {"results": [{"candidate": "Heifer International", "source_url": "https://heifer.org/testland",
+                             "document_kind": "web research", "status": "verified", "reason": "Works there",
+                             "pages": ["https://heifer.org/testland"], "organizations": [entry],
+                             "unmatched_evidence_count": 0},
+                            {"candidate": "Ghost Org", "status": "no_sources", "organizations": [], "pages": []}],
+                "already_in_sheet": [], "left_out": [], "searches": 1}
+    monkeypatch.setattr(assistant.web_research, "research_request", fake_request)
+
+    proposal = client.post(f"/api/sessions/{session['id']}/messages", json={"content": "Does Heifer work here?"}).json()
+    message = proposal["message"]
+    assert message["data"]["kind"] == "plan" and message["data"]["state"] == "proposed" and not asked
+
+    base = f"/api/sessions/{session['id']}/messages/{message['id']}"
+    started = client.post(f"{base}/confirm")
+    assert started.status_code == 201, started.text
+    assert wait(client, started.json()["job"]["id"])["status"] == "completed"
+    assert asked == [["Heifer International"]]
+    assert client.post(f"{base}/confirm").status_code == 422  # runs once
+
+    results = client.get(f"/api/sessions/{session['id']}/messages").json()[-1]
+    assert results["data"]["kind"] == "results" and results["data"]["state"] == "pending"
+    assert [r["status"] for r in results["data"]["results"]] == ["verified", "no_sources"]
+    added = client.post(f"/api/sessions/{session['id']}/messages/{results['id']}/add")
+    assert added.status_code == 200, added.text
+    assert added.json()["data"]["state"] == "added"
+    names = [r["values"]["Organization"] for r in client.get(f"/api/sessions/{session['id']}/records/Organizations").json()["rows"]]
+    assert "Heifer International" in names and "Vet Aid" in names
+    assert client.post(f"/api/sessions/{session['id']}/messages/{results['id']}/add").status_code == 422
+
+
+def test_chat_proposal_can_be_declined(client, monkeypatch):
+    session, _ = new_session(client)
+    _assistant_says(monkeypatch, action="find_more", reply="I'll search for government agencies.",
+                    sheet="Organizations", ask="government agencies working on animal health")
+    message = client.post(f"/api/sessions/{session['id']}/messages", json={"content": "more government orgs"}).json()["message"]
+    assert message["data"]["plan"]["ask"] == "government agencies working on animal health"
+    declined = client.post(f"/api/sessions/{session['id']}/messages/{message['id']}/decline").json()
+    assert declined["data"]["state"] == "declined"
+    assert client.post(f"/api/sessions/{session['id']}/messages/{message['id']}/confirm").status_code == 422
 
 
 def test_follow_up_job_can_add_a_category(client):

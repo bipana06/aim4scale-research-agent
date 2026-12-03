@@ -98,7 +98,8 @@ export default function Workspace() {
       <div className="ws-body">
         <section className="ws-left">
           {job && <JobProgress job={job} />}
-          <Chat session={session} messages={messages} busy={!!running} onSent={onSent} />
+          <Chat session={session} messages={messages} busy={!!running} onSent={onSent}
+                onTablesChanged={() => { setVersion((v) => v + 1); load(); }} />
         </section>
 
         <section className="ws-right">

@@ -60,12 +60,24 @@ def known_countries() -> list[str]:
     return sorted({canonical_country(n).lower(): canonical_country(n) for n in names}.values())
 
 
-def add_message(session_id: str, role: str, content: str, job_id: Optional[str] = None) -> dict:
+def add_message(session_id: str, role: str, content: str, job_id: Optional[str] = None,
+                data: Optional[dict] = None) -> dict:
     with connect() as conn:
         cursor = conn.execute(
-            "INSERT INTO messages (session_id, role, content, job_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (session_id, role, content, job_id, now()))
+            "INSERT INTO messages (session_id, role, content, job_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, role, content, job_id, dumps(data) if data is not None else None, now()))
         return to_dict(conn.execute("SELECT * FROM messages WHERE id = ?", (cursor.lastrowid,)).fetchone())
+
+
+def get_message(message_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return to_dict(conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+
+
+def update_message(message_id: int, data: dict) -> dict:
+    with connect() as conn:
+        conn.execute("UPDATE messages SET data = ? WHERE id = ?", (dumps(data), message_id))
+    return get_message(message_id)
 
 
 def list_messages(session_id: str) -> list[dict]:

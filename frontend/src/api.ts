@@ -61,8 +61,32 @@ export interface Message {
   role: "user" | "assistant" | "system";
   content: string;
   job_id?: string | null;
+  data?: MessageData | null;
   created_at: string;
 }
+
+/** A row an answer cites, with its first links. */
+export interface CitedRow { id: string; category: Category; name: string; sources: string[] }
+
+/** One name a chat task checked. */
+export interface TaskResult {
+  name: string;
+  candidate: string;
+  status: "verified" | "requires_verification" | "rejected" | "no_sources" | "error";
+  reason: string;
+  about: string;
+  sources: string[];
+}
+
+/** What the assistant attached to a message: cited rows, a task to confirm, or a task's results. */
+export type MessageData =
+  | { kind: "answer"; rows: CitedRow[]; tokens?: number }
+  | { kind: "note"; tokens?: number }
+  | { kind: "plan"; state: "proposed" | "confirmed" | "declined"; tokens?: number;
+      plan: { action: "check" | "find_more"; sheet: Category; names?: string[]; ask?: string; estimate: string } }
+  | { kind: "results"; state: "pending" | "added" | "kept" | "done"; sheet: Category; results: TaskResult[];
+      already_in_sheet: string[]; left_out: [string, string][]; searches: number; tokens?: number;
+      table?: Record<string, number> };
 
 export interface Evidence {
   field?: string;
@@ -149,8 +173,12 @@ export const api = {
   createSession: (body: NewResearch) =>
     request<{ session: Session; job: Job | null }>("POST", "/sessions", body),
   messages: (id: string) => request<Message[]>("GET", `/sessions/${id}/messages`),
-  sendMessage: (id: string, body: { content: string; start_research: boolean; additional_entries: number; categories?: Category[] }) =>
-    request<{ session: Session; job: Job | null; message: Message | null }>("POST", `/sessions/${id}/messages`, body),
+  sendMessage: (id: string, content: string) =>
+    request<{ session: Session; job: Job | null; message: Message | null }>("POST", `/sessions/${id}/messages`, { content }),
+  confirmTask: (id: string, messageId: number) =>
+    request<{ session: Session; job: Job | null; message: Message | null }>("POST", `/sessions/${id}/messages/${messageId}/confirm`),
+  declineTask: (id: string, messageId: number) => request<Message>("POST", `/sessions/${id}/messages/${messageId}/decline`),
+  addResults: (id: string, messageId: number) => request<Message>("POST", `/sessions/${id}/messages/${messageId}/add`),
   job: (id: string) => request<Job>("GET", `/jobs/${id}`),
   cancelJob: (id: string) => request<Job>("POST", `/jobs/${id}/cancel`),
   table: (id: string, category: Category, includeDeleted = false) =>

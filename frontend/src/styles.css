@@ -111,7 +111,7 @@ details summary { cursor: pointer; color: var(--muted); }
 .log { max-height: 220px; overflow: auto; background: #1d2420; color: #d6e2d9; padding: 8px; border-radius: 6px; font-size: 11px; white-space: pre-wrap; }
 
 .chat { display: flex; flex-direction: column; gap: 8px; }
-.messages { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.messages { max-height: 460px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .message { padding: 8px 10px; border-radius: 8px; background: var(--bg); }
 .message-user { background: var(--accent-soft); }
 .message-meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
@@ -120,6 +120,17 @@ details summary { cursor: pointer; color: var(--muted); }
 .chat-examples { display: flex; flex-wrap: wrap; gap: 4px; }
 .chat-options { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .chat-options select { width: auto; max-width: 180px; }
+.chat-options { justify-content: space-between; }
+.cited { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border, #e5e5e5); }
+.cited summary { cursor: pointer; color: var(--muted); }
+.cited > div { margin-top: 2px; }
+.source-link { margin-left: 6px; font-size: 12px; }
+.task { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.task-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.result { padding: 6px 8px; border-radius: 6px; background: #fff; border-left: 3px solid #ccc; }
+.result-verified { border-left-color: #2e7d32; }
+.result-requires_verification { border-left-color: #c62828; }
+.result-rejected, .result-no_sources, .result-error { opacity: 0.75; }
 .inline { display: inline-flex; align-items: center; gap: 4px; }
 .inline input { width: 60px; }
 

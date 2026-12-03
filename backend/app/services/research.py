@@ -61,12 +61,3 @@ def follow_up(manager: JobManager, session: dict, *, categories: Optional[list[s
     if merged_categories != session["categories"]:
         sessions.update_session(session["id"], categories=merged_categories)
     return manager.start_research(sessions.get_session(session["id"]), params, name="Follow-up research", message=message)
-
-
-def from_message(manager: JobManager, session: dict, request) -> dict:
-    """A chat instruction becomes a follow-up job: the message steers triage and, unless the
-    request gives its own searches, is also searched for. (An LLM step that turns messages
-    into targeted searches, verification and edits comes with the chat stage.)"""
-    queries = request.extra_queries or [f"{session['country']} {session['sector']} {request.content.strip()}"]
-    return follow_up(manager, session, categories=request.categories, additional_entries=request.additional_entries,
-                     instructions=request.content, extra_queries=queries, message=request.content)

@@ -13,13 +13,13 @@ import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from typing import Optional
+from typing import Callable, Optional
 
 import pipeline
 from app.db import connect, dumps, new_id, now, to_dict
 from app.services import records, sessions
 from app.services.export import export_session
-from common.progress import Reporter, capture_prints
+from common.progress import Reporter, capture_prints, use_reporter
 
 LOG_LINES = 300
 FLUSH_SECONDS = 1.0
@@ -220,6 +220,45 @@ class JobManager:
             reporter.flush(force=True)
             sessions.add_message(session_id, "system", f"Research failed: {type(error).__name__}: {error}", job_id)
             sessions.update_session(session_id, status="failed")
+            _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}\n{traceback.format_exc(limit=5)}",
+                     finished_at=now())
+
+    def start_task(self, session: dict, name: str, run: Callable[[Reporter], None]) -> dict:
+        """A small job started from the chat (checking a few names, a short search): one step,
+        the same progress, log and stop button as research. run(reporter) posts its own chat
+        message with what it found."""
+        with self._lock:
+            if active_job(session["id"]):
+                raise JobConflict("This session already has research running; wait for it or cancel it.")
+            job_id, stamp = new_id(), now()
+            steps = [{"key": "task", "label": name, "status": "pending", "started_at": None, "finished_at": None}]
+            with connect() as conn:
+                conn.execute("INSERT INTO jobs (id, session_id, name, status, params, steps, created_at)"
+                             " VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+                             (job_id, session["id"], name, dumps({}), dumps(steps), stamp))
+        sessions.update_session(session["id"], status="running")
+        self._pool.submit(self._run_task, job_id, session["id"], name, steps, run)
+        return get_job(job_id)
+
+    def _run_task(self, job_id: str, session_id: str, name: str, steps: list[dict],
+                  run: Callable[[Reporter], None]) -> None:
+        reporter = DBReporter(job_id, steps)
+        _set_job(job_id, status="running", started_at=now())
+        reporter.step("task", name)
+        try:
+            with use_reporter(reporter):
+                run(reporter)
+            status = "cancelled" if reporter.cancelled() else "completed"
+            reporter.finish_steps(status)
+            reporter.flush(force=True)
+            sessions.update_session(session_id, status="ready")
+            _set_job(job_id, status=status, finished_at=now())
+        except Exception as error:
+            reporter.failure("job", f"{type(error).__name__}: {error}")
+            reporter.finish_steps("failed")
+            reporter.flush(force=True)
+            sessions.add_message(session_id, "system", f"{name} failed: {type(error).__name__}: {error}", job_id)
+            sessions.update_session(session_id, status="ready")
             _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}\n{traceback.format_exc(limit=5)}",
                      finished_at=now())
 

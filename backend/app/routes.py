@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 
 import source_discovery
 from app import schemas
-from app.services import documents, jobs, records, research, sessions
+from app.services import assistant, documents, jobs, records, research, sessions
 from app.services.export import export_session
 from common.paths import CATEGORIES, canonical_category
 
@@ -102,16 +102,42 @@ def list_messages(session_id: str) -> list[dict]:
 
 
 @router.post("/sessions/{session_id}/messages", response_model=schemas.StartedJob, status_code=201, tags=["sessions"],
-             summary="Send an instruction; by default it starts follow-up research")
-def send_message(session_id: str, body: schemas.NewMessage, request: Request) -> dict:
+             summary="Send a chat message: get an answer from the sheets, or a task to confirm")
+def send_message(session_id: str, body: schemas.NewMessage) -> dict:
     session = _session(session_id)
     if not body.start_research:
         message = sessions.add_message(session_id, "user", body.content)
         return {"session": session, "job": None, "message": message}
+    try:
+        message = assistant.handle_message(session, body.content)
+    except Exception as error:  # the model call failed after retries; the user's message is saved
+        raise HTTPException(502, f"The assistant could not answer: {type(error).__name__}: {error}")
+    return {"session": sessions.get_session(session_id), "job": None, "message": message}
+
+
+@router.post("/sessions/{session_id}/messages/{message_id}/confirm", response_model=schemas.StartedJob,
+             status_code=201, tags=["sessions"], summary="Run the task a chat message proposed")
+def confirm_task(session_id: str, message_id: int, request: Request) -> dict:
+    session = _session(session_id)
     with _Errors():
-        job = research.from_message(_manager(request), session, body)
-    message = next((m for m in reversed(sessions.list_messages(session_id)) if m["job_id"] == job["id"]), None)
-    return {"session": sessions.get_session(session_id), "job": job, "message": message}
+        job = assistant.confirm(_manager(request), session, message_id)
+    return {"session": sessions.get_session(session_id), "job": job, "message": sessions.get_message(message_id)}
+
+
+@router.post("/sessions/{session_id}/messages/{message_id}/decline", response_model=schemas.MessageOut,
+             tags=["sessions"], summary="Decline a proposed task, or keep found results in the chat only")
+def decline_task(session_id: str, message_id: int) -> dict:
+    session = _session(session_id)
+    with _Errors():
+        return assistant.decline(session, message_id)
+
+
+@router.post("/sessions/{session_id}/messages/{message_id}/add", response_model=schemas.MessageOut,
+             tags=["sessions"], summary="Add the results of a chat task to the sheet")
+def add_task_results(session_id: str, message_id: int) -> dict:
+    session = _session(session_id)
+    with _Errors():
+        return assistant.add_to_sheet(session, message_id)
 
 
 # ─── Jobs ────────────────────────────────────────────────────────────────────────────────

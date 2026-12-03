@@ -50,18 +50,14 @@ class FollowUp(BaseModel):
 
 
 class NewMessage(BaseModel):
-    """A chat instruction. With start_research (default) it starts a follow-up job that uses
-    the message as its focus and as a web search."""
+    """A chat message. The assistant answers from the sheets, or proposes a task (check named
+    entities, find more) that runs only when confirmed. start_research=False saves a note."""
 
     # Swagger pre-fills request bodies from this; keep it valid.
-    model_config = ConfigDict(json_schema_extra={"examples": [{"content": "Find more government organizations", "additional_entries": 10}]})
+    model_config = ConfigDict(json_schema_extra={"examples": [{"content": "Which projects end in 2025?"}]})
 
-
-    content: str = Field(min_length=1, examples=["Find more government organizations"])
+    content: str = Field(min_length=1, max_length=4000, examples=["Which projects end in 2025?"])
     start_research: bool = True
-    categories: Optional[list[str]] = None
-    additional_entries: int = Field(10, ge=1, le=500)
-    extra_queries: list[str] = []
 
 
 class CellUpdate(BaseModel):
@@ -166,6 +162,7 @@ class MessageOut(BaseModel):
     role: Literal["user", "assistant", "system"]
     content: str
     job_id: Optional[str] = None
+    data: Optional[dict[str, Any]] = Field(None, description="answer rows, a proposed task, or a task's results")
     created_at: str
 
 

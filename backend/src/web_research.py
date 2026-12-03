@@ -1207,6 +1207,67 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
     return counts
 
 
+# ─── Chat requests: a few names checked, or a short search, on demand ─────────────────────
+
+REQUEST_CHECKS = 10   # most new names one "find more" request checks (each may use one search)
+
+
+def _known_keys(spec: WebSpec, workspace: Workspace) -> set:
+    """Keys of everything this session's sheet has a result for (kept, rejected or not found)."""
+    keys: set = set()
+    for result in read_document.load_results(workspace.extractions_file(spec.category)):
+        names = [result.get("candidate")] + [e.get(spec.name_field) for e in result.get(spec.items_key, [])]
+        for name in filter(None, names):
+            keys |= spec.keys(name, workspace.country)
+    return keys
+
+
+def research_request(spec: WebSpec, workspace: Workspace, sector: str, *, names: Optional[list[str]] = None,
+                     ask: str = "", max_checks: int = REQUEST_CHECKS, reporter: Optional[Reporter] = None) -> dict:
+    """A chat request for one sheet: check the named entities, or find new ones for `ask` with
+    one Google-grounded question (no SerpAPI) and check up to max_checks of them. Checks work
+    as in a full run (free pages first, a search only if needed, cached results reused).
+    Nothing is written to the sheet: the user decides (see add_results).
+
+    Returns {"results": [...], "already_in_sheet": [names], "left_out": [(name, why)], "searches": n}."""
+    reporter = reporter or Reporter()
+    country, model = workspace.country, fast_model()
+    candidates = [Candidate(n.strip(), origins={"seed"}) for n in names or [] if n.strip()]
+    already, left_out = [], []
+    if ask:
+        group = {"key": "request", "label": ask, "ask": ask.replace("{", "(").replace("}", ")")}
+        found = merge_candidates(spec, candidates_from_search_question(spec, group, country, sector, model, reporter)
+                                 or [], country)
+        known = _known_keys(spec, workspace)
+        fresh = [c for c in found if not spec.keys(c.name, country) & known]
+        already = [c.name for c in found if spec.keys(c.name, country) & known]
+        kept, dropped = screen_candidates(spec, fresh, country, sector, triage_model(), reporter) if fresh else ([], [])
+        left_out = [(c.name, why) for c, why in dropped]
+        candidates += kept
+    candidates = merge_candidates(spec, candidates, country)[:max_checks]
+    api_key = os.environ.get("SERPAPI_API_KEY")
+    sector_terms = [t.lower() for t in read_document.SECTOR_TERMS.get(sector.lower(), [sector.lower()])]
+    budget = SearchBudget(max(len(candidates), 1), reporter)
+    try:
+        results = _verify_all(spec, candidates, workspace, sector, model, api_key, sector_terms, reporter, True, budget)
+    except SearchStopped as stop:
+        results = stop.results
+    return {"results": [r for r in results if r["status"] != "cancelled"], "already_in_sheet": already,
+            "left_out": left_out, "searches": budget.used}
+
+
+def add_results(spec: WebSpec, workspace: Workspace, results: list[dict]) -> None:
+    """Put checked results into the sheet's extraction file (replacing earlier results for the
+    same names), where the merge step reads them."""
+    country = workspace.country
+    new_keys = set().union(*(spec.keys(r["candidate"], country) for r in results)) if results else set()
+    output = workspace.extractions_file(spec.category)
+    kept = [r for r in read_document.load_results(output)
+            if not r.get("candidate") or not spec.keys(r["candidate"], country) & new_keys]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(kept + results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 # ─── Coverage notes (thin areas are reported, not padded) ────────────────────────────────
 
 

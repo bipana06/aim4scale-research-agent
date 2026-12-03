@@ -371,3 +371,28 @@ def test_cached_check_is_reused_for_another_wording_but_not_for_a_shared_acronym
     wr._remember_check(spec, ws, "Livestock", model, path, [result["candidate"]])
     assert wr.cached_check(spec, ws, Candidate("Asian Development Bank (ADB) Cambodia"), "Livestock", model) == result
     assert wr.cached_check(spec, ws, Candidate("Agence de Développement Bretonne (ADB)"), "Livestock", model) is None
+
+
+
+def test_chat_request_checks_only_new_names_and_at_most_max_checks(data_dir, monkeypatch):
+    """A "find more" request: names already in the sheet are not checked again, at most
+    max_checks are checked, and nothing is written to the sheet."""
+    ws = Workspace.for_country("Testland")
+    spec = ro.SPEC
+    ws.extractions_file("Organizations").parent.mkdir(parents=True, exist_ok=True)
+    ws.extractions_file("Organizations").write_text(json.dumps([
+        {"candidate": "Vet Aid", "status": "verified", "organizations": [{"organization_name": "Vet Aid"}]}]))
+    found = [wr.Candidate(n, origins={"search question"}) for n in ["Vet Aid", "Farm Co", "Dairy Union", "Herd Net"]]
+    monkeypatch.setattr(wr, "candidates_from_search_question", lambda *a, **k: found)
+    checked = []
+
+    def fake_verify(spec, candidates, *a, **k):
+        checked.extend(c.name for c in candidates)
+        return [{"candidate": c.name, "status": "verified", "organizations": []} for c in candidates]
+    monkeypatch.setattr(wr, "_verify_all", fake_verify)
+    before = ws.extractions_file("Organizations").read_text()
+    out = wr.research_request(spec, ws, "Livestock", ask="dairy groups", max_checks=2)
+    assert out["already_in_sheet"] == ["Vet Aid"] and len(checked) == 2 and "Vet Aid" not in checked
+    assert ws.extractions_file("Organizations").read_text() == before
+    wr.add_results(spec, ws, out["results"])
+    assert len(json.loads(ws.extractions_file("Organizations").read_text())) == 3
