@@ -36,10 +36,11 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -73,9 +74,14 @@ IATI_FIELDS = [
     "participating_org_narrative", "participating_org_role", "activity_status_code",
     "activity_date_type", "activity_date_iso_date", "budget_value", "budget_value_currency",
     "default_currency", "sector_code", "sector_narrative", "sector_percentage", "sector_vocabulary",
-    "recipient_country_code",
+    "recipient_country_code", "document_link_url",
 ]
 IATI_MAX_ROWS = 100
+# Public pages for the links in the sheet: the API URLs need a key (IATI) or show raw JSON.
+IATI_PUBLIC_PAGE = "https://d-portal.iatistandard.org/ctrack.html#view=act&aid="  # IATI's own viewer, no key
+WORLD_BANK_PAGE = "https://projects.worldbank.org/en/projects-operations/project-detail/"
+MAX_DOCUMENT_LINKS = 3  # the publisher's own documents or project pages kept per IATI activity
+SHARED_LINK_LIMIT = 3   # a link given by more activities than this is boilerplate (general conditions etc.)
 MAIN_SHARE_PERCENT = 20  # sector share (%) from which the sector counts as a main component
 # Sector words too ambiguous to mark a title on their own ("Feed 80 homeless people").
 # "animal feed" still matches through "animal".
@@ -239,7 +245,7 @@ def world_bank_result(record: dict, sector: str, terms: list[str]) -> Optional[d
     if relevance is None:
         return None  # matched the search only through its documents; not evidently a sector project
 
-    url = f"{WORLD_BANK_PROJECTS}?{urlencode({'format': 'json', 'id': project_id})}"
+    url = WORLD_BANK_PAGE + quote(project_id, safe="")
     project = _empty_project()
     evidence = project["evidence"]
     project.update(project_name=name, project_id=f"World Bank {project_id}", relevance=relevance,
@@ -287,7 +293,30 @@ def iati_projects(country_iso2: str, sector: str, terms: list[str], api_key: str
         result = iati_result(record, sector, terms)
         if result:
             results.append(result)
+    _drop_shared_links([r["projects"][0] for r in results])
     return results
+
+
+def _document_links(record: dict) -> list[str]:
+    """The documents and pages the publisher links to the activity (reports, appraisals, its
+    own project page), in the publisher's order. Site landing pages ("ifad.org/en/iati") are
+    skipped: they don't lead to the project."""
+    links = []
+    for url in dict.fromkeys(str(u).strip() for u in _as_list(record.get("document_link_url"))):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            continue
+        if not re.search(r"\d", parts.path + parts.query) and parts.path.strip("/").count("/") < 2:
+            continue
+        links.append(url)
+    return links
+
+
+def _drop_shared_links(projects: list[dict]) -> None:
+    """Keep each activity's first few own links; drop links that many activities share."""
+    counts = Counter(url for p in projects for url in p.get("document_links", []))
+    for p in projects:
+        p["document_links"] = [u for u in p.get("document_links", []) if counts[u] <= SHARED_LINK_LIMIT][:MAX_DOCUMENT_LINKS]
 
 
 def _first(value) -> Optional[str]:
@@ -325,8 +354,9 @@ def iati_result(record: dict, sector: str, terms: list[str]) -> Optional[dict]:
     if relevance is None:
         return None
 
-    url = f"{IATI_ACTIVITIES}?{urlencode({'q': f'iati_identifier:{json.dumps(identifier)}', 'wt': 'json'})}"
+    url = IATI_PUBLIC_PAGE + quote(identifier, safe="")
     project = _empty_project()
+    project["document_links"] = _document_links(record)
     evidence = project["evidence"]
     project.update(project_name=name, project_id=identifier, relevance=relevance)
     sector_names = [str(s) for s in _as_list(record.get("sector_narrative"))]

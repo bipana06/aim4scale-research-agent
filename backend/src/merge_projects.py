@@ -207,9 +207,11 @@ def merge_group(group: list[dict]) -> dict:
             key=lambda s: s["as_of"] or "", reverse=True,
         ),
         "conflicts": [],
-        # Web research cites several pages per entry: their evidence links count too.
+        # Web research cites several pages per entry: their evidence links count too. A registry
+        # record adds the publisher's own documents for it (where the record came from).
         "sources": _distinct([e["source_url"] for e in group]
-                             + [item.get("source_url") for e in group for item in e.get("evidence", [])]),
+                             + [item.get("source_url") for e in group for item in e.get("evidence", [])]
+                             + [url for e in group for url in e.get("document_links") or []]),
         "evidence": evidence,
         "unmatched_evidence_count": sum(e.get("unmatched_evidence_count", 0) for e in group),
         "verification_status": merge_status([e.get("verification_status") for e in group]),

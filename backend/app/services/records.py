@@ -18,6 +18,7 @@ from app.db import connect, dumps, new_id, now, to_dict
 import merge_digital
 import merge_organizations
 import merge_projects
+import project_registries
 from merge_organizations import name_keys
 from merge_projects import donor_ids, id_keys, similar_names
 
@@ -56,9 +57,18 @@ def same_entity(a: dict, b: dict) -> bool:
     return a["fuzzy"] and any(similar_names(x, y) for x in a["names"] for y in b["names"])
 
 
+# Links earlier runs gave registry projects: API queries a reader can't open (IATI needs a
+# key). Registry rows now link to public pages, so an update drops these.
+RETIRED_LINKS = (project_registries.IATI_ACTIVITIES, project_registries.WORLD_BANK_PROJECTS)
+
+
+def _retired(url: Optional[str]) -> bool:
+    return bool(url) and url.startswith(RETIRED_LINKS)
+
+
 def _merge_evidence(new: list[dict], old: list[dict]) -> list[dict]:
     """The new run's evidence plus anything earlier runs had that it no longer has."""
-    return new + [item for item in old if item not in new]
+    return new + [item for item in old if item not in new and not _retired(item.get("source_url"))]
 
 
 def sync_from_pipeline(session_id: str, category: str, merged: list[dict]) -> dict:
@@ -89,7 +99,8 @@ def sync_from_pipeline(session_id: str, category: str, merged: list[dict]) -> di
             data = dict(record)
             for older in matches:  # never lose evidence or sources an earlier run found
                 data["evidence"] = _merge_evidence(data.get("evidence", []), older["data"].get("evidence", []))
-                data["sources"] = list(dict.fromkeys(data.get("sources", []) + older["data"].get("sources", [])))
+                data["sources"] = list(dict.fromkeys(data.get("sources", []) + [
+                    url for url in older["data"].get("sources", []) if not _retired(url)]))
             if data == first["data"]:
                 counts["unchanged"] += 1
             else:

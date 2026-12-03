@@ -39,7 +39,7 @@ IATI_ADB = {
 def test_world_bank_records_become_registry_projects():
     result = registries.world_bank_result(WB_LIVESTOCK, "Livestock", TERMS)
     project = result["projects"][0]
-    assert result["document_kind"] == "registry" and result["source_url"].endswith("id=P165945")
+    assert result["document_kind"] == "registry" and result["source_url"] == registries.WORLD_BANK_PAGE + "P165945"
     assert project["project_id"] == "World Bank P165945" and project["relevance"] == "direct"
     assert project["status"] == "implementing"
     assert (project["approval_date"], project["end_date"]) == ("2019-12-13", "2025-06-30")
@@ -153,3 +153,18 @@ def test_blocked_site_is_labelled_and_not_requested_again(data_dir, fake_gemini,
     blocked = [r for r in results if r.get("blocked")]
     assert len(blocked) == 3 and "refused automated access" in blocked[0]["error"]
     assert reporter.counters["documents_blocked"] == 3 and reporter.counters["documents_processed"] == 1
+
+
+def test_registry_rows_link_to_public_pages_and_the_publishers_documents():
+    report = "https://example.org/reports/2024/mongolia-livestock-final.pdf"
+    boilerplate = "https://example.org/media/general_conditions_2013.pdf"
+    records = [{**IATI_ADB, "iati_identifier": f"XM-1-{i}", "document_link_url": [boilerplate]} for i in range(4)]
+    records[0]["document_link_url"] = ["https://example.org/en/iati", report, boilerplate]
+    results = [registries.iati_result(r, "Livestock", TERMS) for r in records]
+    registries._drop_shared_links([r["projects"][0] for r in results])
+    first = results[0]
+    # IATI's public viewer (no API key), the publisher's own report; no landing page or boilerplate.
+    assert first["source_url"] == registries.IATI_PUBLIC_PAGE + "XM-1-0"
+    assert first["projects"][0]["document_links"] == [report]
+    merged, _ = merge_projects.merge_projects([first])
+    assert merged[0]["sources"] == [first["source_url"], report]
