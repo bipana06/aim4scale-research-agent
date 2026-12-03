@@ -19,7 +19,7 @@ import pipeline
 from app.db import connect, dumps, new_id, now, to_dict
 from app.services import records, sessions
 from app.services.export import export_session
-from common.progress import Reporter, capture_prints, use_reporter
+from common.progress import Reporter, capture_prints, log_usage, use_reporter
 
 LOG_LINES = 300
 FLUSH_SECONDS = 1.0
@@ -182,6 +182,15 @@ class JobManager:
         reporter = DBReporter(job_id, steps)
         _set_job(job_id, status="running", started_at=now())
         session = sessions.get_session(session_id)
+        started = time.monotonic()
+        try:
+            self._research(job_id, session_id, session, params, reporter)
+        finally:
+            log_usage(f"{params.country} research ({', '.join(params.categories)}; job {job_id})",
+                      reporter.counters, time.monotonic() - started)
+
+    def _research(self, job_id: str, session_id: str, session: dict, params: pipeline.ResearchParams,
+                  reporter: "DBReporter") -> None:
         try:
             with capture_prints(reporter):  # discovery and downloads print their progress
                 summary = pipeline.run_research(params, sessions.workspace(session), reporter)
@@ -245,9 +254,11 @@ class JobManager:
         reporter = DBReporter(job_id, steps)
         _set_job(job_id, status="running", started_at=now())
         reporter.step("task", name)
+        started = time.monotonic()
         try:
             with use_reporter(reporter):
                 run(reporter)
+            log_usage(f"chat task: {name} (job {job_id})", reporter.counters, time.monotonic() - started)
             status = "cancelled" if reporter.cancelled() else "completed"
             reporter.finish_steps(status)
             reporter.flush(force=True)

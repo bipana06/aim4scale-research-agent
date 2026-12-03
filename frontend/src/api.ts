@@ -138,8 +138,8 @@ export interface NewResearch {
   country: string;
   sector: string;
   categories: Category[];
-  target_entries: number;
-  max_sources: number;
+  target_entries?: number;
+  max_sources?: number;
   download_pdfs: boolean;
   seed_orgs: string[];
   instructions: string;
@@ -162,6 +162,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     }
     throw new Error(detail || `HTTP ${response.status}`);
   }
+  if (response.status === 204) return null as T;
   return response.json() as Promise<T>;
 }
 
@@ -173,6 +174,9 @@ export const api = {
   createSession: (body: NewResearch) =>
     request<{ session: Session; job: Job | null }>("POST", "/sessions", body),
   messages: (id: string) => request<Message[]>("GET", `/sessions/${id}/messages`),
+  renameSession: (id: string, title: string) => request<Session>("PATCH", `/sessions/${id}`, { title }),
+  deleteSession: (id: string) => request<null>("DELETE", `/sessions/${id}`),
+  jobs: (id: string) => request<Job[]>("GET", `/sessions/${id}/jobs`),
   sendMessage: (id: string, content: string) =>
     request<{ session: Session; job: Job | null; message: Message | null }>("POST", `/sessions/${id}/messages`, { content }),
   confirmTask: (id: string, messageId: number) =>

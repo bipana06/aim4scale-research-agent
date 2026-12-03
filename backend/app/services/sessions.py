@@ -26,13 +26,13 @@ def get_session(session_id: str) -> Optional[dict]:
 
 
 def list_sessions() -> list[dict]:
-    """Newest first, with row counts and the latest job's status."""
+    """Newest first (by start, so renaming doesn't reorder), with row counts and the latest job's status."""
     with connect() as conn:
         rows = conn.execute("""
             SELECT s.*,
                    (SELECT COUNT(*) FROM records r WHERE r.session_id = s.id AND r.deleted = 0) AS record_count,
                    (SELECT j.status FROM jobs j WHERE j.session_id = s.id ORDER BY j.created_at DESC LIMIT 1) AS last_job_status
-            FROM sessions s ORDER BY s.updated_at DESC""").fetchall()
+            FROM sessions s ORDER BY s.created_at DESC""").fetchall()
     return [to_dict(r) for r in rows]
 
 
@@ -44,6 +44,20 @@ def update_session(session_id: str, **fields) -> None:
     assignments = ", ".join(f"{key} = ?" for key in fields)
     with connect() as conn:
         conn.execute(f"UPDATE sessions SET {assignments} WHERE id = ?", (*fields.values(), session_id))
+
+
+def rename_session(session_id: str, title: str) -> Optional[dict]:
+    with connect() as conn:  # the title only: renaming isn't new research activity
+        conn.execute("UPDATE sessions SET title = ? WHERE id = ?", (title.strip(), session_id))
+    return get_session(session_id)
+
+
+def delete_session(session_id: str) -> None:
+    """Remove a session from the app (its chat, jobs and table rows go with it). The files it
+    wrote under data/countries/<Country>/sessions/<id>/ are kept on disk, and the country's
+    caches are shared with other sessions, so nothing researched is lost."""
+    with connect() as conn:
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
 
 def workspace(session: dict) -> Workspace:

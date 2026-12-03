@@ -140,3 +140,22 @@ class capture_prints(use_reporter):
             if not isinstance(sys.stdout, _StdoutRouter):
                 sys.stdout = _StdoutRouter(sys.stdout)
         return super().__enter__()
+
+
+def log_usage(label: str, counters: dict, seconds: Optional[float] = None) -> None:
+    """One line of token and call usage on the backend's terminal (for testing costs; never
+    shown in the app). Writes to the real stderr, past any job's print capture."""
+    c = counters
+    parts = [f"{c.get('tokens_total', 0):,} tokens ({c.get('tokens_input', 0):,} in, "
+             f"{c.get('tokens_output', 0):,} out, {c.get('tokens_thinking', 0):,} thinking)",
+             f"{c.get('llm_calls', 0)} AI calls"]
+    if c.get("web_searches") or c.get("sources_discovered"):
+        parts.append(f"{c.get('web_searches', 0)} new checking searches")
+    steps = {k[len("tokens_"):]: v for k, v in c.items()
+             if k.startswith("tokens_") and k not in ("tokens_total", "tokens_input", "tokens_output",
+                                                      "tokens_thinking", "tokens_cached") and v}
+    if steps:
+        parts.append("by step: " + ", ".join(f"{k} {v:,}" for k, v in steps.items()))
+    if seconds is not None:
+        parts.append(f"{seconds:.0f}s")
+    print(f"[usage] {label}: " + " · ".join(parts), file=sys.__stderr__, flush=True)

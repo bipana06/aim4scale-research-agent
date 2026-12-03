@@ -94,6 +94,21 @@ def get_session(session_id: str) -> dict:
     return {"session": session, "latest_job": history[0] if history else None, "counts": counts}
 
 
+@router.patch("/sessions/{session_id}", response_model=schemas.SessionOut, tags=["sessions"], summary="Rename a session")
+def rename_session(session_id: str, body: schemas.SessionRename) -> dict:
+    _session(session_id)
+    return sessions.rename_session(session_id, body.title)
+
+
+@router.delete("/sessions/{session_id}", status_code=204, tags=["sessions"],
+               summary="Remove a session from the app (its files on disk are kept)")
+def delete_session(session_id: str) -> None:
+    _session(session_id)
+    if jobs.active_job(session_id):
+        raise HTTPException(409, "Research is running in this session; stop it first.")
+    sessions.delete_session(session_id)
+
+
 @router.get("/sessions/{session_id}/messages", response_model=list[schemas.MessageOut], tags=["sessions"],
             summary="Chat history and research instructions")
 def list_messages(session_id: str) -> list[dict]:

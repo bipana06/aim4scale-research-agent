@@ -1,94 +1,114 @@
+// The "Work status" card in the agent panel: what the latest job is doing, its steps, failures and log.
+// Token counts are logged to the backend terminal only.
+import { AnimatePresence, motion } from "framer-motion";
 import { useState } from "react";
 import { Job } from "../api";
-import { StatusBadge, formatNumber, shortDate } from "./ui";
+import { Check, Chevron, X } from "./icons";
+import { formatNumber, timeOf } from "./ui";
 
-const ICON: Record<string, string> = { completed: "✓", running: "●", failed: "✕", cancelled: "■", skipped: "–", pending: "○" };
+const DONE = new Set(["completed", "skipped"]);
 
-// Counters worth showing, in reading order: [key, label].
-const COUNTERS: [string, string][] = [
-  ["sources_discovered", "Sources found"],
-  ["sources_to_read", "Picked to read"],
-  ["registry_projects", "Registry projects"],
-  ["web_candidates", "Candidates to check"],
-  ["web_verified", "Verified"],
-  ["web_requires_verification", "Need verification"],
-  ["web_rejected", "Not confirmed (left out)"],
-  ["pages_opened", "Pages opened"],
-  ["documents_processed", "Documents read"],
-  ["documents_cached", "Reused (cache)"],
-  ["documents_duplicate", "Duplicates skipped"],
-  ["documents_failed", "Failed"],
-  ["documents_blocked", "Blocked by site"],
-  ["documents_skipped", "Abandoned (not needed)"],
-  ["llm_timeouts", "Gemini timeouts"],
-  ["pdfs_downloaded", "PDFs downloaded"],
-  ["entities_extracted", "Entities found"],
-  ["quotes_not_found", "Quotes not found"],
-  ["llm_calls", "LLM calls"],
-];
+function title(job: Job): { text: string; tone: string } {
+  if (job.status === "running" || job.status === "pending") {
+    const step = job.steps.find((s) => s.status === "running");
+    return { text: job.cancel_requested ? "Stopping…" : step?.label ?? `${job.name}…`, tone: "running" };
+  }
+  if (job.status === "failed") return { text: `${job.name} failed`, tone: "failed" };
+  if (job.status === "cancelled") return { text: `${job.name} stopped`, tone: "stopped" };
+  return { text: `${job.name} complete`, tone: "" };
+}
 
 export default function JobProgress({ job }: { job: Job }) {
-  const [showLog, setShowLog] = useState(false);
-  const c = job.counters;
   const active = job.status === "running" || job.status === "pending";
-  const pages = c.pages_total ? `${formatNumber(c.pages_sent)} of ${formatNumber(c.pages_total)} pages sent` : null;
+  const [showSteps, setShowSteps] = useState(active);
+  const [showLog, setShowLog] = useState(false);
+  const [showFailures, setShowFailures] = useState(false);
+  const done = job.steps.filter((s) => DONE.has(s.status)).length;
+  const total = job.steps.length || 1;
+  const head = title(job);
   const downloads = job.files.filter((f) => f.toLowerCase().endsWith(".pdf"));
 
   return (
-    <div className="card job">
-      <div className="job-head">
-        <strong>{job.name}</strong> <StatusBadge status={job.status} />
-        <span className="muted small"> started {shortDate(job.started_at || job.created_at)}</span>
+    <motion.div className="work" layout initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+      <div className="work-label">Work status · {job.name}</div>
+      <div className={"work-title " + head.tone}>
+        <AnimatePresence mode="wait">
+          <motion.span key={head.text} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }}
+                       transition={{ duration: 0.18 }}>
+            {head.text}
+          </motion.span>
+        </AnimatePresence>
       </div>
 
-      <ol className="steps">
-        {job.steps.map((s) => (
-          <li key={s.key} className={`step step-${s.status}`}>
-            <span className="step-icon">{ICON[s.status] ?? "○"}</span> {s.label}
-          </li>
-        ))}
-      </ol>
-
-      <div className="counters">
-        {COUNTERS.filter(([key]) => c[key]).map(([key, label]) => (
-          <div key={key} className={"counter" + (key === "documents_failed" ? " bad" : "")}>
-            <span className="counter-value">{formatNumber(c[key])}</span>
-            <span className="counter-label">{label}</span>
-          </div>
-        ))}
-      </div>
-
-      {c.tokens_total ? (
-        <div className="muted small tokens">
-          Tokens: {formatNumber(c.tokens_total)} total · {formatNumber(c.tokens_input)} in · {formatNumber(c.tokens_output)} out
-          · {formatNumber(c.tokens_thinking)} thinking{c.tokens_triage ? ` · triage ${formatNumber(c.tokens_triage)}` : ""}
-          {c.tokens_extract ? ` · reading ${formatNumber(c.tokens_extract)}` : ""}{pages ? ` · ${pages}` : ""}
+      <div className="progress">
+        <div className="bar">
+          <motion.div className={"bar-fill" + (active ? " running" : "")} initial={false}
+                      animate={{ width: `${Math.max(4, (done / total) * 100)}%` }} transition={{ duration: 0.5, ease: "easeOut" }} />
         </div>
-      ) : null}
+        <span className="progress-count">{done}/{job.steps.length}</span>
+      </div>
 
-      {job.error && <div className="banner error small"><strong>Job failed:</strong> {job.error.split("\n")[0]}</div>}
+      <button className={"steps-toggle" + (showSteps ? " open" : "")} onClick={() => setShowSteps(!showSteps)}>
+        All steps <Chevron size={14} />
+      </button>
+      <AnimatePresence initial={false}>
+        {showSteps && (
+          <motion.ol className="steps" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                     exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22 }}>
+            {job.steps.map((s) => (
+              <li key={s.key} className={`step step-${s.status}`}>
+                <span className="step-icon">
+                  {s.status === "completed" && <Check size={10} strokeWidth={3} />}
+                  {s.status === "failed" && <X size={10} strokeWidth={3} />}
+                </span>
+                {s.label}
+              </li>
+            ))}
+          </motion.ol>
+        )}
+      </AnimatePresence>
 
-      {job.failures.length > 0 && (
-        <details className="failures">
-          <summary>{job.failures.length} document(s) or step(s) failed — the rest of the research continued</summary>
-          <ul>
+      {job.error && <div className="banner error small"><strong>Failed:</strong> {job.error.split("\n")[0]}</div>}
+
+      <div className="work-links">
+        {job.failures.length > 0 && (
+          <button className="link small danger" onClick={() => setShowFailures(!showFailures)}>
+            {job.failures.length} failed {showFailures ? "▴" : "▾"}
+          </button>
+        )}
+        {job.log.length > 0 && (
+          <button className="link small" onClick={() => setShowLog(!showLog)}>{showLog ? "Hide" : "Show"} activity log</button>
+        )}
+      </div>
+      <AnimatePresence initial={false}>
+        {showFailures && (
+          <motion.ul className="failures-list" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                     exit={{ height: 0, opacity: 0 }}>
+            <li className="muted small">The rest of the research continued without these.</li>
             {job.failures.map((f, i) => (
               <li key={i}><span className="mono small">{f.item}</span><br /><span className="muted small">{f.error.split("\n")[0]}</span></li>
             ))}
-          </ul>
-        </details>
-      )}
-
+          </motion.ul>
+        )}
+        {showLog && (
+          <motion.pre className="log" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }}>
+            {job.log.join("\n")}
+          </motion.pre>
+        )}
+      </AnimatePresence>
       {downloads.length > 0 && (
-        <details>
-          <summary>{downloads.length} PDF(s) downloaded</summary>
-          <ul className="mono small">{downloads.map((f) => <li key={f}>{f}</li>)}</ul>
+        <details className="small downloads">
+          <summary>{downloads.length} PDF{downloads.length === 1 ? "" : "s"} kept</summary>
+          <ul className="mono">{downloads.map((f) => <li key={f}>{f.split("/").pop()}</li>)}</ul>
         </details>
       )}
 
-      <button className="link small" onClick={() => setShowLog(!showLog)}>{showLog ? "Hide" : "Show"} activity log</button>
-      {showLog && <pre className="log">{job.log.join("\n")}</pre>}
-      {active && <div className="muted small">Updating every 2 seconds…</div>}
-    </div>
+      <div className="work-foot">
+        <span>Started {timeOf(job.started_at || job.created_at)}</span>
+        <span>{active ? "Live" : job.finished_at ? `Ended ${timeOf(job.finished_at)}` : ""}</span>
+      </div>
+      {job.counters.llm_timeouts ? <div className="muted small">{formatNumber(job.counters.llm_timeouts)} Gemini timeouts</div> : null}
+    </motion.div>
   );
 }

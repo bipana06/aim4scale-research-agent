@@ -23,7 +23,7 @@ def start_new(manager: JobManager, request) -> tuple[dict, Optional[dict]]:
     if not request.start:
         return session, None
     summary = (f"New research: {params.country}, {params.sector}, {', '.join(params.categories)}; "
-               f"target {params.target_entries} per category")
+               f"{params.mode} search")
     if params.instructions:
         summary += f". Instructions: {params.instructions}"
     job = manager.start_research(session, params, name="Research", message=summary)

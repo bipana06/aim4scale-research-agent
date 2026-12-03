@@ -1,5 +1,7 @@
+import { AnimatePresence, motion } from "framer-motion";
 import { FormEvent, Fragment, useEffect, useMemo, useState } from "react";
 import { api, Category, CATEGORY_LABELS, Evidence, Row, Table } from "../api";
+import { Chevron, Download, Plus, Search, Trash, X } from "./icons";
 import { cellText, hostOf } from "./ui";
 
 interface Props {
@@ -7,12 +9,13 @@ interface Props {
   category: Category;
   version: number;
   researched: boolean;
+  exportUrl: string;
   onChange: () => void;
 }
 
 const NAME_COLUMN: Record<Category, string> = { Organizations: "Organization", Projects: "Project", Digital: "Name" };
 
-export default function ResultsTable({ sessionId, category, version, researched, onChange }: Props) {
+export default function ResultsTable({ sessionId, category, version, researched, exportUrl, onChange }: Props) {
   const [table, setTable] = useState<Table | null>(null);
   const [showDeleted, setShowDeleted] = useState(false);
   const [search, setSearch] = useState("");
@@ -64,8 +67,8 @@ export default function ResultsTable({ sessionId, category, version, researched,
     });
   }
 
-  if (error && !table) return <div className="banner error">{error}</div>;
-  if (!table) return <p className="muted">Loading…</p>;
+  if (error && !table) return <div className="banner error" style={{ margin: 16 }}>{error}</div>;
+  if (!table) return <div className="loading-line" />;
 
   const readOnly = new Set(table.read_only);
   const empty = table.rows.length === 0;
@@ -73,18 +76,24 @@ export default function ResultsTable({ sessionId, category, version, researched,
   return (
     <div className="results">
       <div className="toolbar">
-        <input className="search" placeholder={`Search ${CATEGORY_LABELS[category].toLowerCase()}…`} value={search}
-               onChange={(e) => setSearch(e.target.value)} />
+        <div className="search-box">
+          <Search size={15} />
+          <input placeholder={`Search ${CATEGORY_LABELS[category].toLowerCase()}…`} value={search}
+                 onChange={(e) => setSearch(e.target.value)} />
+        </div>
         <label className="check small">
           <input type="checkbox" checked={showDeleted} onChange={(e) => setShowDeleted(e.target.checked)} /> Show deleted
         </label>
         <span className="spacer" />
-        <span className="legend small"><span className="swatch edited" /> edited by you <span className="swatch manual" /> added by you</span>
-        <button onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "+ Add row"}</button>
+        <button onClick={() => setAdding(!adding)}>{adding ? <><X size={14} /> Cancel</> : <><Plus size={14} /> Add row</>}</button>
+        <a className="button primary" href={exportUrl}><Download size={14} /> Export to Excel</a>
       </div>
-      {error && <div className="banner error small">{error}</div>}
+      {error && <div className="banner error small" style={{ margin: "0 16px 8px" }}>{error}</div>}
 
+      <AnimatePresence>
       {adding && (
+        <motion.div key="add" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }}
+                    style={{ overflow: "hidden" }}>
         <AddRow category={category} columns={table.columns.filter((c) => !readOnly.has(c))}
                 onAdd={async (values, evidence) => {
                   await act(() => api.addRow(sessionId, category, values, evidence), (row) => {
@@ -93,7 +102,9 @@ export default function ResultsTable({ sessionId, category, version, researched,
                     onChange();
                   });
                 }} />
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {empty && !adding ? (
         <div className="empty">
@@ -116,8 +127,9 @@ export default function ResultsTable({ sessionId, category, version, researched,
                 <Fragment key={row.id}>
                   <tr className={(row.origin === "manual" ? "manual " : "") + (row.deleted ? "deleted" : "")}>
                     <td className="sticky-col">
-                      <button className="link small" onClick={() => setOpen(open === row.id ? null : row.id)}>
-                        {open === row.id ? "▾" : "▸"} {row.evidence.length} quote{row.evidence.length === 1 ? "" : "s"}
+                      <button className="link quotes-button" onClick={() => setOpen(open === row.id ? null : row.id)}>
+                        <Chevron size={13} style={{ transform: open === row.id ? "none" : "rotate(-90deg)", transition: "transform .15s" }} />
+                        {row.evidence.length} quote{row.evidence.length === 1 ? "" : "s"}
                       </button>
                       {row.evidence.some((e) => e.found === false || e.mentions_entity === false) && <span className="warn" title="Some quotes need checking">!</span>}
                     </td>
@@ -151,7 +163,7 @@ export default function ResultsTable({ sessionId, category, version, researched,
                         </td>
                       );
                     })}
-                    <td>
+                    <td className={"row-actions" + (confirming === row.id ? " open" : "")}>
                       {row.deleted
                         ? <button className="small" onClick={() => act(() => api.restoreRow(row.id), (r) => { replaceRow(r); onChange(); })}>Restore</button>
                         : confirming === row.id
@@ -159,7 +171,7 @@ export default function ResultsTable({ sessionId, category, version, researched,
                               <button className="small danger" onClick={() => remove(row)} title="You can restore it with Show deleted">Confirm delete</button>
                               <button className="small" onClick={() => setConfirming(null)}>Keep</button>
                             </span>
-                          : <button className="small danger" onClick={() => setConfirming(row.id)}>Delete</button>}
+                          : <button className="ghost danger" title="Delete row" onClick={() => setConfirming(row.id)}><Trash size={14} /></button>}
                     </td>
                   </tr>
                   {open === row.id && (
@@ -175,10 +187,17 @@ export default function ResultsTable({ sessionId, category, version, researched,
           </table>
         </div>
       )}
-      <p className="muted small">
-        Click a cell to edit (Enter saves, Shift+Enter new line, Esc cancels). Grey columns come from the evidence and
-        can't be edited. Your edits are kept when research is re-run; the extracted value shows on hover.
-      </p>
+      <div className="sheet-foot">
+        <span>
+          {search ? `${rows.length} of ${table.rows.length} rows` : `${table.rows.length} rows`} · Click a cell to edit (Enter saves, Esc cancels).
+          Your edits survive a re-run.
+        </span>
+        <span className="legend">
+          <span><span className="swatch edited" />Edited by you</span>
+          <span><span className="swatch manual" />Added by you</span>
+          <span><span className="swatch verify" />Requires verification</span>
+        </span>
+      </div>
     </div>
   );
 }
@@ -206,12 +225,12 @@ function EvidenceList({ items, onAdd }: { items: Evidence[]; onAdd: (item: Evide
       {items.map((e, i) => (
         <div key={i} className="quote">
           <div className="quote-meta">
-            {e.field && <span className="badge">{e.field}</span>}
-            {e.found === false && <span className="badge badge-failed">quote not found in source</span>}
-            {e.match === "pieces" && <span className="badge" title={'The quote joins passages with "..."; each piece was found in the source'}>joined passages</span>}
-            {e.mentions_entity === false && <span className="badge badge-pending">may not be about this entry</span>}
-            {e.added_by === "user" && <span className="badge badge-new">added by you</span>}
-            {e.origin === "registry" && <span className="badge badge-completed" title="Published record from a donor registry API, not a document quote">registry record</span>}
+            {e.field && <span className="tag">{e.field}</span>}
+            {e.found === false && <span className="tag red">quote not found in source</span>}
+            {e.match === "pieces" && <span className="tag" title={'The quote joins passages with "..."; each piece was found in the source'}>joined passages</span>}
+            {e.mentions_entity === false && <span className="tag amber">may not be about this entry</span>}
+            {e.added_by === "user" && <span className="tag blue">added by you</span>}
+            {e.origin === "registry" && <span className="tag green" title="Published record from a donor registry API, not a document quote">registry record</span>}
             {e.source_url && <a href={e.source_url} target="_blank" rel="noreferrer">{hostOf(e.source_url)}</a>}
             {e.page ? <span className="muted"> · page {e.page}</span> : null}
           </div>

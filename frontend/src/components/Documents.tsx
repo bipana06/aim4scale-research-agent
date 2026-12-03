@@ -11,17 +11,17 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
     api.documents(sessionId).then(setDocs).catch((e) => setError(e.message));
   }, [sessionId, version]);
 
-  if (error) return <div className="banner error">{error}</div>;
-  if (!docs) return <p className="muted">Loading…</p>;
+  if (error) return <div className="banner error" style={{ margin: 16 }}>{error}</div>;
+  if (!docs) return <div className="loading-line" />;
   const shown = filter === "all" ? docs : docs.filter((d) => d.status === filter);
   const count = (s: string) => docs.filter((d) => d.status === s).length;
 
   return (
     <div className="documents">
-      <div className="toolbar">
+      <div className="toolbar doc-filters">
         {(["all", "read", "failed", "blocked", "not read"] as const).map((f) => (
           <button key={f} className={"chip" + (filter === f ? " active" : "")} onClick={() => setFilter(f)}>
-            {f} ({f === "all" ? docs.length : count(f)})
+            {f[0].toUpperCase() + f.slice(1)} <span className="count">{f === "all" ? docs.length : count(f)}</span>
           </button>
         ))}
       </div>
@@ -38,7 +38,7 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
                   <div className="muted small">{hostOf(d.url)}{d.kind ? ` · ${d.kind}` : ""}</div>
                 </td>
                 <td>
-                  <span className={`badge badge-${d.status === "read" ? "completed" : d.status === "failed" ? "failed" : d.status === "blocked" ? "cancelled" : "pending"}`}>
+                  <span className={`tag ${d.kind === "registry" ? "blue" : d.status === "read" ? "green" : d.status === "failed" ? "red" : d.status === "blocked" ? "amber" : ""}`}>
                     {d.kind === "registry" ? "registry" : d.status}
                   </span>
                   {d.error && <div className="muted small">{d.error.split("\n")[0].slice(0, 140)}</div>}
@@ -55,6 +55,11 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
             ))}
           </tbody>
         </table>
+        {shown.length === 0 && <div className="empty">No sources {filter === "all" ? "yet" : `marked ${filter}`}.</div>}
+      </div>
+      <div className="sheet-foot">
+        <span>{docs.length} sources considered · {count("read")} read · triage scores are 0–3</span>
+        <span>Blocked sites refused automated reading; open them in your browser.</span>
       </div>
     </div>
   );

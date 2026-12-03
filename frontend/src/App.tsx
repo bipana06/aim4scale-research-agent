@@ -1,7 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, CSSProperties, useCallback, useContext, useEffect, useState } from "react";
 import { Route, Routes } from "react-router-dom";
 import { api, Session } from "./api";
 import Sidebar from "./components/Sidebar";
+import { Resizer, useStoredWidth } from "./components/ui";
 import NewResearch from "./pages/NewResearch";
 import Workspace from "./pages/Workspace";
 
@@ -16,6 +17,7 @@ export const useSessions = () => useContext(Context);
 export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useStoredWidth("sidebar-width", 248, 200, 420);
 
   const refreshSessions = useCallback(() => {
     api.sessions().then((s) => { setSessions(s); setError(null); }).catch((e) => setError(String(e.message || e)));
@@ -30,8 +32,11 @@ export default function App() {
 
   return (
     <Context.Provider value={{ sessions, refreshSessions }}>
-      <div className="app">
-        <Sidebar sessions={sessions} />
+      <div className="app" style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}>
+        <div className="sidebar-wrap">
+          <Sidebar sessions={sessions} />
+          <Resizer edge="right" width={sidebarWidth} onChange={setSidebarWidth} min={200} max={420} initial={248} />
+        </div>
         <main className="main">
           {error && <div className="banner error">Can't reach the backend: {error}. Is it running on port 8000?</div>}
           <Routes>

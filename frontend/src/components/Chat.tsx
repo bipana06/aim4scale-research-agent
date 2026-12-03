@@ -1,74 +1,91 @@
+// The right-hand "Research agent" panel: the latest job's work status, then the research chat.
+import { AnimatePresence, motion } from "framer-motion";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { api, CATEGORY_LABELS, Job, Message, MessageData, Session, TaskResult } from "../api";
-import { shortDate } from "./ui";
+import { Chevron, External, Leaf, Send } from "./icons";
+import JobProgress from "./JobProgress";
+import { hostOf, timeOf } from "./ui";
 
 // Shortcuts: each goes through the assistant like a typed message.
-const EXAMPLES = [
-  "Which projects end in 2025?",
-  "Who funds livestock work here?",
-  "What's missing from these sheets?",
-  "Find more government organizations",
-  "Write a short assessment of the projects",
-];
+function suggestions(session: Session): string[] {
+  return [
+    "Which projects end in 2025?",
+    `Who funds ${session.sector.toLowerCase()} work here?`,
+    "What's missing from these sheets?",
+    "Find more government organizations",
+    "Write a short assessment of the projects",
+  ];
+}
 
-const STATUS: Record<TaskResult["status"], string> = {
-  verified: "Verified", requires_verification: "Requires verification", rejected: "Not confirmed",
-  no_sources: "No sources found", error: "Error",
+const STATUS: Record<TaskResult["status"], [string, string]> = {
+  verified: ["Verified", "green"], requires_verification: ["Requires verification", "red"],
+  rejected: ["Not confirmed", ""], no_sources: ["No sources found", ""], error: ["Error", "red"],
 };
 
 interface Props {
   session: Session;
+  job: Job | null;
   messages: Message[];
   busy: boolean;
-  onSent: (job: Job | null) => void;
+  onSent: (job: Job | null) => Promise<void> | void;
   onTablesChanged: () => void;
-}
-
-function host(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return url;
-  }
 }
 
 function Links({ urls }: { urls: string[] }) {
   return (
     <>
       {urls.map((url) => (
-        <a key={url} href={url} target="_blank" rel="noreferrer" className="source-link">{host(url)}</a>
+        <a key={url} href={url} target="_blank" rel="noreferrer" className="source-link">{hostOf(url)}<External size={10} /></a>
       ))}
     </>
   );
 }
 
-export default function Chat({ session, messages, busy, onSent, onTablesChanged }: Props) {
+// Only a job that failed outright is shown in red ("Research failed: TimeoutError: ..."); a finished
+// run that mentions a few failed documents is not.
+const JOB_FAILED = /^[^.]{0,120}? failed: [A-Za-z_.]+:/;
+
+const appear = { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] } };
+
+export default function Chat({ session, job, messages, busy, onSent, onTablesChanged }: Props) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [pending, setPending] = useState<string | null>(null); // the question shown while it's being answered
   const [acting, setActing] = useState<number | null>(null); // message whose button was clicked
   const [error, setError] = useState<string | null>(null);
-  const end = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
 
-  // Braces matter: newer browsers return a Promise from scrollIntoView, and an effect must
-  // return nothing or a cleanup function.
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "nearest" });
+    const el = scroller.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, [messages.length, sending]);
 
-  async function send(event?: FormEvent) {
+  // Grow the box with its text, up to the CSS max height.
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight + 2}px`;
+  }, [text]);
+
+  async function send(event?: FormEvent, content = text) {
     event?.preventDefault();
-    if (!text.trim()) return;
+    const question = content.trim();
+    if (!question || sending) return;
     setSending(true);
+    setPending(question);
+    setText("");
     setError(null);
     try {
-      const result = await api.sendMessage(session.id, text.trim());
-      setText("");
-      onSent(result.job);
+      const result = await api.sendMessage(session.id, question);
+      await onSent(result.job);
     } catch (e) {
       setError((e as Error).message);
-      onSent(null); // the question itself was saved; show it
+      await onSent(null); // the question itself was saved; show it
     } finally {
       setSending(false);
+      setPending(null);
     }
   }
 
@@ -99,10 +116,10 @@ export default function Chat({ session, messages, busy, onSent, onTablesChanged 
     if (data.kind === "answer" && data.rows.length > 0) {
       return (
         <details className="cited">
-          <summary className="small">Sources ({data.rows.length} {data.rows.length === 1 ? "row" : "rows"})</summary>
+          <summary>Sources · {data.rows.length} {data.rows.length === 1 ? "row" : "rows"} <Chevron size={12} /></summary>
           {data.rows.map((row) => (
-            <div key={row.id} className="small">
-              <span className="muted">[{row.id}]</span> {row.name} <Links urls={row.sources} />
+            <div key={row.id} className="cited-row">
+              <span className="muted">{row.id}</span> {row.name} <Links urls={row.sources} />
             </div>
           ))}
         </details>
@@ -112,22 +129,22 @@ export default function Chat({ session, messages, busy, onSent, onTablesChanged 
       const plan = data.plan;
       return (
         <div className="task">
-          <div className="small">
+          <div className="task-title">
             <strong>{plan.action === "check" ? "Check" : "Find more"}</strong> · {CATEGORY_LABELS[plan.sheet]}
             {plan.names && plan.names.length > 0 && <>: {plan.names.join(", ")}</>}
             {plan.ask && <>: {plan.ask}</>}
           </div>
-          <div className="muted small">Cost: {plan.estimate}</div>
+          <div className="task-cost">Cost: {plan.estimate}</div>
           {data.state === "proposed" ? (
             <div className="task-actions">
-              <button className="primary" disabled={working || busy} onClick={() => act(message, "confirm")}>
+              <motion.button whileTap={{ scale: 0.97 }} className="primary" disabled={working || busy} onClick={() => act(message, "confirm")}>
                 {working ? "Starting…" : "Run it"}
-              </button>
+              </motion.button>
               <button disabled={working} onClick={() => act(message, "decline")}>No thanks</button>
-              {busy && <span className="muted small">Wait for the running research to finish.</span>}
+              {busy && <span className="muted small">Wait for the running job to finish.</span>}
             </div>
           ) : (
-            <div className="muted small">{data.state === "confirmed" ? "Started." : "Not run."}</div>
+            <div className="muted small">{data.state === "confirmed" ? "Started — see Work status above." : "Not run."}</div>
           )}
         </div>
       );
@@ -135,21 +152,25 @@ export default function Chat({ session, messages, busy, onSent, onTablesChanged 
     if (data.kind === "results") {
       return (
         <div className="task">
-          {data.results.map((r) => (
-            <div key={r.candidate} className={"result result-" + r.status}>
-              <div><strong>{r.name}</strong> <span className="muted small">· {STATUS[r.status] ?? r.status}</span></div>
-              {(r.about || r.reason) && <div className="small">{r.status === "verified" || r.status === "requires_verification" ? r.about || r.reason : r.reason}</div>}
-              {r.sources.length > 0 && <div className="small"><Links urls={r.sources} /></div>}
-            </div>
-          ))}
+          {data.results.map((r) => {
+            const [label, tone] = STATUS[r.status] ?? [r.status, ""];
+            const found = r.status === "verified" || r.status === "requires_verification";
+            return (
+              <div key={r.candidate} className={"result result-" + r.status}>
+                <div><strong>{r.name}</strong> <span className={"tag " + tone}>{label}</span></div>
+                {(r.about || r.reason) && <div className="muted">{found ? r.about || r.reason : r.reason}</div>}
+                {r.sources.length > 0 && <div><Links urls={r.sources} /></div>}
+              </div>
+            );
+          })}
           {data.already_in_sheet.length > 0 && (
             <div className="muted small">Already in the sheet: {data.already_in_sheet.join(", ")}</div>
           )}
           {data.state === "pending" ? (
             <div className="task-actions">
-              <button className="primary" disabled={working} onClick={() => act(message, "add")}>
+              <motion.button whileTap={{ scale: 0.97 }} className="primary" disabled={working} onClick={() => act(message, "add")}>
                 {working ? "Adding…" : `Add to ${CATEGORY_LABELS[data.sheet]}`}
-              </button>
+              </motion.button>
               <button disabled={working} onClick={() => act(message, "decline")}>Keep in chat only</button>
             </div>
           ) : data.state === "added" ? (
@@ -163,43 +184,97 @@ export default function Chat({ session, messages, busy, onSent, onTablesChanged 
     return null;
   }
 
+  function render(m: Message) {
+    if (m.role === "user") {
+      return (
+        <motion.div key={m.id} className="user-turn" {...appear}>
+          <div className="bubble-user">{m.content}</div>
+          <div className="msg-time">{timeOf(m.created_at)}</div>
+        </motion.div>
+      );
+    }
+    if (m.role === "system") {
+      return (
+        <motion.div key={m.id} className={"notice" + (JOB_FAILED.test(m.content) ? " bad" : "")} {...appear}>
+          {m.content}
+        </motion.div>
+      );
+    }
+    return (
+      <motion.div key={m.id} className="msg-assistant" {...appear}>
+        <div className="msg-icon"><Leaf size={14} /></div>
+        <div>
+          <div className="msg-body">{m.content}</div>
+          {m.data && extra(m, m.data)}
+          <div className="msg-time">{timeOf(m.created_at)}</div>
+        </div>
+      </motion.div>
+    );
+  }
+
   return (
-    <div className="card chat">
-      <div className="chat-title"><strong>Research chat</strong></div>
-      <div className="messages">
-        {messages.length === 0 && (
-          <p className="muted small">
-            Ask about the sheets, ask for a written assessment, or ask to check a name or find more.
-            Anything that spends searches asks you first.
-          </p>
-        )}
-        {messages.map((m) => (
-          <div key={m.id} className={`message message-${m.role}`}>
-            <div className="message-meta">
-              {m.role === "user" ? "You" : m.role === "system" ? "Research" : "Assistant"} · {shortDate(m.created_at)}
-            </div>
-            <div className="message-body">{m.content}</div>
-            {m.data && extra(m, m.data)}
-          </div>
-        ))}
-        {sending && <div className="message message-assistant muted small">Thinking…</div>}
-        <div ref={end} />
+    <aside className="agent">
+      <div className="agent-head">
+        <div className="agent-mark"><Leaf size={17} /></div>
+        <div>
+          <strong>Ask Agent</strong>
+          <div className="muted small">Ask about the sheets, check a name or find more</div>
+        </div>
       </div>
-      <form onSubmit={send} className="chat-form">
-        <textarea rows={2} value={text} onChange={(e) => setText(e.target.value)} disabled={sending}
-                  placeholder="e.g. Is ADB financing anything livestock related?"
-                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
-        <div className="chat-examples">
-          {EXAMPLES.map((ex) => <button type="button" key={ex} className="chip" onClick={() => setText(ex)}>{ex}</button>)}
+
+      {job && <div className="agent-top"><JobProgress key={job.id} job={job} /></div>}
+      <div className="agent-scroll" ref={scroller}>
+        <div className="thread">
+          {messages.length === 0 && !pending && (
+            <div className="notice">
+              Answers come from this research's sheets, with the rows they rely on. Anything that spends searches is
+              proposed first and runs only when you confirm.
+            </div>
+          )}
+          {messages.map(render)}
+          <AnimatePresence>
+            {pending && (
+              <motion.div key="pending" className="user-turn" {...appear} exit={{ opacity: 0 }}>
+                <div className="bubble-user">{pending}</div>
+              </motion.div>
+            )}
+            {sending && (
+              <motion.div key="typing" className="msg-assistant" {...appear} exit={{ opacity: 0 }}>
+                <div className="msg-icon"><Leaf size={14} /></div>
+                <div className="typing">
+                  {[0, 1, 2].map((i) => (
+                    <motion.span key={i} animate={{ y: [0, -4, 0], opacity: [0.4, 1, 0.4] }}
+                                 transition={{ duration: 0.9, repeat: Infinity, delay: i * 0.15 }} />
+                  ))}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
-        <div className="chat-options">
-          <span className="muted small">Enter sends · Shift+Enter for a new line</span>
-          <button className="primary" type="submit" disabled={sending || !text.trim()}>
-            {sending ? "Thinking…" : "Send"}
-          </button>
+      </div>
+
+      <form onSubmit={send} className="composer">
+        {messages.length < 4 && (
+          <div className="suggestions">
+            {suggestions(session).map((s) => (
+              <motion.button whileHover={{ y: -1 }} whileTap={{ scale: 0.97 }} type="button" key={s} className="chip"
+                             disabled={sending} onClick={() => send(undefined, s)}>{s}</motion.button>
+            ))}
+          </div>
+        )}
+        <AnimatePresence>
+          {error && <motion.div className="banner error small" {...appear} exit={{ opacity: 0 }}>{error}</motion.div>}
+        </AnimatePresence>
+        <div className="input-row">
+          <textarea ref={input} rows={1} value={text} onChange={(e) => setText(e.target.value)} disabled={sending}
+                    placeholder={`Ask about ${session.country}…`}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
+          <motion.button whileTap={{ scale: 0.92 }} className="primary send" type="submit" disabled={sending || !text.trim()}
+                         aria-label="Send">
+            <Send size={17} />
+          </motion.button>
         </div>
-        {error && <div className="banner error small">{error}</div>}
       </form>
-    </div>
+    </aside>
   );
 }

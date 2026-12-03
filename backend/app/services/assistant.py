@@ -30,7 +30,7 @@ import research_projects
 import web_research
 from app.services import records, sessions
 from app.services.export import export_session
-from common.progress import QuietReporter, Reporter, use_reporter
+from common.progress import QuietReporter, Reporter, log_usage, use_reporter
 
 SPECS = {"Organizations": research_organizations.SPEC, "Projects": research_projects.SPEC,
          "Digital": research_digital.SPEC}
@@ -144,6 +144,7 @@ def handle_message(session: dict, content: str) -> dict:
             lambda: web_research._ask_structured(web_research.fast_model(), prompt, ChatTurn, CHAT_THINKING),
             counter)
     usage = {"tokens": _tokens(counter)}
+    log_usage(f"chat answer ({turn.action}) in {session['country']} session {session_id}", counter.counters)
     if turn.action == "answer":
         cited = [label for label in dict.fromkeys(re.findall(r"\[([OPD]\d+)\]", turn.reply)) if label in rows]
         data = {"kind": "answer", "rows": [{"id": label, "category": rows[label]["category"],

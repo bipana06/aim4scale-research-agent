@@ -248,3 +248,12 @@ def test_docs_examples_are_valid_requests(client):
         if hasattr(model, "categories") and model.categories:
             from common.paths import canonical_category
             [canonical_category(c) for c in model.categories]
+
+
+def test_session_can_be_renamed_and_deleted(client):
+    session, _ = new_session(client)
+    renamed = client.patch(f"/api/sessions/{session['id']}", json={"title": "Testland baseline"})
+    assert renamed.status_code == 200 and renamed.json()["title"] == "Testland baseline"
+    assert client.delete(f"/api/sessions/{session['id']}").status_code == 204
+    assert client.get(f"/api/sessions/{session['id']}").status_code == 404
+    assert all(s["id"] != session["id"] for s in client.get("/api/sessions").json())

@@ -60,6 +60,10 @@ class NewMessage(BaseModel):
     start_research: bool = True
 
 
+class SessionRename(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
 class CellUpdate(BaseModel):
 
     # Swagger pre-fills request bodies from this; keep it valid.
