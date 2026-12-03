@@ -43,7 +43,7 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -76,6 +76,7 @@ PDF_PAGES_PER_DOCUMENT = 3    # pages of a PDF skimmed: those naming the candida
 EXCERPT_CHARS = 9_000         # most text sent per page (~2k tokens)
 SNIPPET_BATCH = 60            # search results per name-listing call
 WORKERS = 8                   # candidates verified at once (Gemini calls are capped globally too)
+STOP_POLL_SECONDS = 1.0       # how often a wait on parallel work checks whether the user pressed Stop
 WEB_RESEARCH_KIND = "web research"
 VERIFIED, REQUIRES_VERIFICATION, REJECTED = "verified", "requires_verification", "rejected"
 
@@ -211,6 +212,7 @@ def candidates_from_sources(spec: WebSpec, rows: list[dict], country: str, secto
     numbered = list(enumerate(rows, start=1))
     for start in range(0, len(numbered), SNIPPET_BATCH):
         batch = numbered[start:start + SNIPPET_BATCH]
+        _stop_point(reporter)  # outside the try: a Stop is not a failed batch
         try:
             answer = read_document._call_with_retry(
                 lambda: _ask_structured(model, _listing_prompt(spec, batch, country, sector), NameList), reporter)
@@ -271,6 +273,7 @@ def screen_candidates(spec: WebSpec, candidates: list[Candidate], country: str, 
     kept += [c for c in candidates if "seed" in c.origins]
     for start in range(0, len(screened), SCREEN_BATCH):
         batch = screened[start:start + SCREEN_BATCH]
+        _stop_point(reporter)
         lines = "\n".join(_screen_line(i, c) for i, c in enumerate(batch, start=1))
         prompt = f"""Candidate {spec.noun}s for a {s} assessment of {country}, with what is known about each:
 
@@ -712,19 +715,52 @@ def ask_assessment(spec: WebSpec, model: str, candidate: Candidate, sources: lis
                            checking_thinking_budget())
 
 
-def _open(workspace: Workspace, url: str, reporter: Optional[Reporter]) -> Optional[dict]:
-    """A page's text through the shared text cache; None if it can't be read."""
+_unopened_lock = threading.Lock()
+
+
+def unopened_record(workspace: Workspace) -> Path:
+    """The session's pages web research couldn't open: {url: {"status", "error", "categories"}}
+    (listed in the Sources tab)."""
+    return workspace.root / "unopened.json"
+
+
+def _record_unopened(workspace: Workspace, url: str, category: Optional[str], status: str, error: str) -> None:
+    path = unopened_record(workspace)
+    with _unopened_lock:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except ValueError:
+            record = {}
+        entry = record.setdefault(url, {"status": status, "error": error, "categories": []})
+        entry.update(status=status, error=error)
+        if category and category not in entry["categories"]:
+            entry["categories"].append(category)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _is_blocked(error: Exception) -> bool:
+    """The site refused the reader (HTTP 401/403), now or when it was remembered as dead."""
+    return isinstance(error, read_document.BlockedBySite) or (
+        isinstance(error, httpx.HTTPStatusError) and error.response.status_code in read_document.BLOCKED_CODES)
+
+
+def _open(workspace: Workspace, url: str, reporter: Optional[Reporter], category: Optional[str] = None) -> Optional[dict]:
+    """A page's text through the shared text cache; None if it can't be read (then it's
+    recorded for the Sources tab, and counted once for the "Failed to open" card)."""
     try:
         document = read_document.load_document(workspace, url)
         if reporter:
             reporter.add("pages_opened")
         return document
-    except read_document.BlockedBySite:
+    except Exception as error:
+        blocked = _is_blocked(error)
         if reporter:
-            reporter.add("documents_blocked")
-    except Exception:
-        if reporter:
-            reporter.add("pages_failed")
+            reporter.add("documents_blocked" if blocked
+                         else "dead_links_skipped" if isinstance(error, read_document.DeadLink) else "pages_failed")
+            reporter.add_unique("links_unopened", url)
+        _record_unopened(workspace, url, category, "blocked" if blocked else "failed",
+                         f"{type(error).__name__}: {error}"[:300])
     return None
 
 
@@ -850,7 +886,8 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
             if url in seen:
                 continue
             seen.add(url)
-            document = _open(workspace, url, reporter)
+            _stop_point(reporter)
+            document = _open(workspace, url, reporter, spec.category)
             if not document:
                 continue
             own = _own_site(url, candidate)
@@ -863,7 +900,8 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
                 for link in find_related_pages(url, country, spec.contact_page) or []:
                     if link not in seen and len(opened) <= PAGES_PER_CANDIDATE:
                         seen.add(link)
-                        page = _open(workspace, link, reporter)
+                        _stop_point(reporter)
+                        page = _open(workspace, link, reporter, spec.category)
                         if page:
                             add(link, page)
 
@@ -877,6 +915,7 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
     chosen = list(leads)
     if not shows_country() and api_key:
         for query in _queries(spec, candidate, country, sector):
+            _stop_point(reporter)
             if budget is not None and not budget.take(query):
                 break
             try:
@@ -904,6 +943,7 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
                    "document": {"kind": "snippet", "pages": [{"page": None, "text": t}]}} for i, t in texts]
 
     # 3. One model call over the opened pages.
+    _stop_point(reporter)
     try:
         answer = read_document._call_with_retry(
             lambda: ask_assessment(spec, model, candidate, opened, country, sector), reporter)
@@ -993,13 +1033,18 @@ def _verify_all(spec: WebSpec, candidates: list[Candidate], workspace: Workspace
     job_reporter = current_reporter()
     search_down = threading.Event()
 
+    def cancelled(candidate: Candidate) -> dict:
+        return {"candidate": candidate.name, "status": "cancelled", spec.items_key: []}
+
     def one(candidate: Candidate) -> dict:
         if reporter.cancelled() or search_down.is_set():
-            return {"candidate": candidate.name, "status": "cancelled", spec.items_key: []}
+            return cancelled(candidate)
         try:
             with use_reporter(job_reporter):
                 result = research_candidate(spec, candidate, workspace, sector, model, api_key, sector_terms,
                                             reporter, use_cache, budget)
+        except Stopped:
+            return cancelled(candidate)
         except SearchUnavailable as error:
             if not search_down.is_set():
                 search_down.set()
@@ -1013,8 +1058,19 @@ def _verify_all(spec: WebSpec, candidates: list[Candidate], workspace: Workspace
         reporter.log(f"  {mark} {candidate.name}: {result['status'].replace('_', ' ')}{reason}")
         return result
 
-    with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="check") as pool:
-        results = list(pool.map(one, candidates))
+    # Waits in short steps so Stop takes effect at once: candidates not finished by then count as
+    # not checked (a later run checks them; finished checks are cached).
+    pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="check")
+    futures = [pool.submit(one, c) for c in candidates]
+    try:
+        pending = set(futures)
+        while pending:
+            _, pending = wait(pending, timeout=STOP_POLL_SECONDS, return_when=FIRST_COMPLETED)
+            if pending and reporter.cancelled():
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    results = [f.result() if f.done() and not f.cancelled() else cancelled(c) for f, c in zip(futures, candidates)]
     if search_down.is_set():
         raise SearchStopped(results)
     return results
@@ -1028,7 +1084,99 @@ class SearchStopped(Exception):
         self.results = results
 
 
-def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livestock",
+class Stopped(Exception):
+    """The user pressed Stop. Raised between pages, searches and model calls; what was being
+    worked on is dropped (nothing half-checked is cached)."""
+
+
+def _stop_point(reporter: Optional[Reporter]) -> None:
+    if reporter is not None and reporter.cancelled():
+        raise Stopped()
+
+
+def _run_parallel(calls: list, workers: int, reporter: Optional[Reporter], prefix: str) -> list:
+    """Run calls (no-argument functions) in a thread pool; their results in order. When the user
+    presses Stop, stop waiting at once: queued calls are dropped and Stopped is raised. Calls
+    already running finish in the background and their results are not used."""
+    pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix=prefix)
+    futures = [pool.submit(call) for call in calls]
+    try:
+        pending = set(futures)
+        while pending:
+            _, pending = wait(pending, timeout=STOP_POLL_SECONDS, return_when=FIRST_COMPLETED)
+            if pending:
+                _stop_point(reporter)
+        return [f.result() for f in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _gap_round(spec: WebSpec, workspace: Workspace, sector: str, gaps: list[dict], cache: dict,
+               candidates: list[Candidate], results: list[dict], budget: SearchBudget, model: str,
+               listing_model: str, api_key: str, sector_terms: list[str], reporter: Reporter, use_cache: bool,
+               max_candidates: int) -> tuple[list[dict], list[Candidate]]:
+    """Themes with nothing verified get one targeted search each; new names found there are
+    screened and checked. Returns the results and candidates with the gap round's added."""
+    label, country = spec.category, workspace.country
+    reporter.log(f"{label}: gap round for " + ", ".join(g["label"] for g in gaps))
+    gap_rows = []
+    for group in gaps:
+        query = f"{country} {group['query'].format(sector=sector.lower())}"
+        if not budget.take(query):
+            reporter.log(f"{label}: search budget used up; gap round stops here")
+            break
+        try:
+            gap_rows += [{"url": r.get("link", ""), "title": r.get("title", ""), "snippet": r.get("snippet", ""),
+                          "domain": _host(r.get("link", ""))}
+                         for r in serpapi_search(query, api_key, _session(), max_results=10,
+                                                 raise_unavailable=True)]
+        except SearchUnavailable as error:
+            reporter.failure(f"{label} gap round", str(error))
+            break
+        except Exception as error:
+            reporter.failure(f"gap search: {group['label']}", f"{type(error).__name__}: {error}")
+    known = set().union(*(spec.keys(c.name, country) for c in candidates)) if candidates else set()
+    gap_listed: set = set()
+    gap_rows = [r for r in gap_rows if r["url"] not in set(cache["listed_urls"])]
+    new = [c for c in merge_candidates(spec, candidates_from_sources(spec, gap_rows, country, sector, listing_model,
+                                                                      reporter, listed=gap_listed), country)
+           if not spec.keys(c.name, country) & known]
+    for c in new:
+        c.origins.add("gap round")
+    new, gap_screened = screen_candidates(spec, new, country, sector, listing_model, reporter) if new else ([], [])
+    _log_screened(f"{label} gap round", gap_screened, reporter)
+    cache["listed_urls"] = sorted(set(cache["listed_urls"]) | gap_listed)
+    cache["screened_out"].update({c.name: why for c, why in gap_screened})
+    cache["candidates"] += [_candidate_to_dict(c) for c in new]
+    save_candidate_cache(spec, workspace, sector, cache)
+    room = max(0, max_candidates + GAP_EXTRA - len(candidates))
+    if new and room:
+        reporter.log(f"{label}: gap round checking {min(len(new), room)} new names")
+        try:
+            results += _verify_all(spec, new[:room], workspace, sector, model, api_key, sector_terms,
+                                   reporter, use_cache, budget)
+        except SearchStopped as stop:
+            results += stop.results
+        candidates = candidates + new[:room]
+    return results, candidates
+
+
+def research_category(spec: WebSpec, workspace: Workspace, *args, reporter: Optional[Reporter] = None,
+                      **kwargs) -> dict:
+    """See _research_category. A Stop before any candidate was checked ends the sheet with
+    nothing new (the candidate list found so far is saved only once screening finishes)."""
+    reporter = reporter or Reporter()
+    started = time.time()
+    try:
+        return _research_category(spec, workspace, *args, reporter=reporter, **kwargs)
+    except Stopped:
+        reporter.log(f"{spec.category}: stopped")
+        return {VERIFIED: 0, REQUIRES_VERIFICATION: 0, REJECTED: 0, "no_sources": 0, "error": 0, "candidates": 0,
+                "seconds": round(time.time() - started), "thin": [], "search_stopped": False, "new_searches": 0,
+                "stopped": True}
+
+
+def _research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livestock",
                       extra_candidates: Optional[list[Candidate]] = None, model: Optional[str] = None,
                       listing_model: Optional[str] = None, max_candidates: int = MAX_CANDIDATES,
                       search_questions: bool = True, gap_round: bool = True,
@@ -1066,17 +1214,17 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
             return fn(*args, **kwargs)
 
     newly_listed: set = set()
-    with ThreadPoolExecutor(max_workers=len(spec.groups) + 1, thread_name_prefix="cand") as pool:
-        listing = pool.submit(in_job, candidates_from_sources, spec, new_rows, country, sector, listing_model,
-                              reporter, listed=newly_listed)  # no new rows: no model call
-        questions = [(g, pool.submit(in_job, candidates_from_search_question, spec, g, country, sector, model, reporter))
-                     for g in to_ask]
-        fresh = listing.result()
-        for group, future in questions:
-            answer = future.result()
-            if answer is not None:
-                cache["questions"].append(group["key"])
-                fresh += answer
+    answers = _run_parallel(
+        [lambda: in_job(candidates_from_sources, spec, new_rows, country, sector, listing_model, reporter,
+                        listed=newly_listed)]  # no new rows: no model call
+        + [lambda g=g: in_job(candidates_from_search_question, spec, g, country, sector, model, reporter)
+           for g in to_ask],
+        len(spec.groups) + 1, reporter, "cand")
+    fresh = answers[0]
+    for group, answer in zip(to_ask, answers[1:]):
+        if answer is not None:
+            cache["questions"].append(group["key"])
+            fresh += answer
     if known:
         reporter.log(f"{label}: {len(known)} names from this country's candidate list "
                      f"(saved {cache['created'][:10]}); {len(new_rows)} new search results listed, "
@@ -1136,46 +1284,11 @@ def research_category(spec: WebSpec, workspace: Workspace, sector: str = "Livest
 
     gaps = [g for g in spec.groups if g["key"] not in covered()]
     if gap_round and api_key and gaps and not reporter.cancelled() and not search_stopped:
-        reporter.log(f"{label}: gap round for " + ", ".join(g["label"] for g in gaps))
-        gap_rows = []
-        for group in gaps:
-            query = f"{country} {group['query'].format(sector=sector.lower())}"
-            if not budget.take(query):
-                reporter.log(f"{label}: search budget used up; gap round stops here")
-                break
-            try:
-                gap_rows += [{"url": r.get("link", ""), "title": r.get("title", ""), "snippet": r.get("snippet", ""),
-                              "domain": _host(r.get("link", ""))}
-                             for r in serpapi_search(query, api_key, _session(), max_results=10,
-                                                     raise_unavailable=True)]
-            except SearchUnavailable as error:
-                reporter.failure(f"{label} gap round", str(error))
-                break
-            except Exception as error:
-                reporter.failure(f"gap search: {group['label']}", f"{type(error).__name__}: {error}")
-        known = set().union(*(spec.keys(c.name, country) for c in candidates)) if candidates else set()
-        gap_listed: set = set()
-        gap_rows = [r for r in gap_rows if r["url"] not in set(cache["listed_urls"])]
-        new = [c for c in merge_candidates(spec, candidates_from_sources(spec, gap_rows, country, sector, listing_model,
-                                                                          reporter, listed=gap_listed), country)
-               if not spec.keys(c.name, country) & known]
-        for c in new:
-            c.origins.add("gap round")
-        new, gap_screened = screen_candidates(spec, new, country, sector, listing_model, reporter) if new else ([], [])
-        _log_screened(f"{label} gap round", gap_screened, reporter)
-        cache["listed_urls"] = sorted(set(cache["listed_urls"]) | gap_listed)
-        cache["screened_out"].update({c.name: why for c, why in gap_screened})
-        cache["candidates"] += [_candidate_to_dict(c) for c in new]
-        save_candidate_cache(spec, workspace, sector, cache)
-        room = max(0, max_candidates + GAP_EXTRA - len(candidates))
-        if new and room:
-            reporter.log(f"{label}: gap round checking {min(len(new), room)} new names")
-            try:
-                results += _verify_all(spec, new[:room], workspace, sector, model, api_key, sector_terms,
-                                       reporter, use_cache, budget)
-            except SearchStopped as stop:
-                results += stop.results
-            candidates = candidates + new[:room]
+        try:
+            results, candidates = _gap_round(spec, workspace, sector, gaps, cache, candidates, results, budget, model,
+                                             listing_model, api_key, sector_terms, reporter, use_cache, max_candidates)
+        except Stopped:
+            pass  # what was checked before the Stop is saved below
 
     # 4. Save in the extraction-file shape the merge step reads. Results of earlier runs this
     # run did not re-check are kept (a follow-up adds to the sheet, never shrinks it), and so
@@ -1241,7 +1354,11 @@ def research_request(spec: WebSpec, workspace: Workspace, sector: str, *, names:
         known = _known_keys(spec, workspace)
         fresh = [c for c in found if not spec.keys(c.name, country) & known]
         already = [c.name for c in found if spec.keys(c.name, country) & known]
-        kept, dropped = screen_candidates(spec, fresh, country, sector, triage_model(), reporter) if fresh else ([], [])
+        try:
+            kept, dropped = screen_candidates(spec, fresh, country, sector, triage_model(), reporter) \
+                if fresh else ([], [])
+        except Stopped:
+            return {"results": [], "already_in_sheet": already, "left_out": [], "searches": 0}
         left_out = [(c.name, why) for c, why in dropped]
         candidates += kept
     candidates = merge_candidates(spec, candidates, country)[:max_checks]

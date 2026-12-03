@@ -146,7 +146,7 @@ export default function NewResearch() {
                           exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22 }}>
                 <label className="check">
                   <input type="checkbox" checked={downloadPdfs} onChange={(e) => setDownloadPdfs(e.target.checked)} />
-                  Keep copies of PDFs (deleted after 15 days)
+                  Keep copies of the PDFs the rows cite (deleted after 15 days)
                 </label>
               </motion.div>
             )}

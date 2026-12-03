@@ -158,6 +158,53 @@ def _sources_to_read(workspace: Workspace, category: str, limit: int) -> list[di
     return [r for r in rows if r["url"].strip() not in done][:limit]
 
 
+CITED_PDF_LIMIT = 60  # most PDFs one web run keeps copies of
+
+
+def cited_pdfs(workspace: Workspace, categories: list[str]) -> list[str]:
+    """PDF links cited as evidence by the rows web research kept (verified or requiring
+    verification), once each. A link counts as a PDF if its saved text says so, or by its name."""
+    urls: list[str] = []
+    for category in categories:
+        for result in read_document.load_results(workspace.extractions_file(category)):
+            if result.get("status") not in ("verified", "requires_verification"):
+                continue
+            for entry in result.get(EXTRACTORS[category].items_key, []):
+                for item in entry.get("evidence", []):
+                    url = (item.get("source_url") or "").strip()
+                    if url and url not in urls:
+                        urls.append(url)
+    kinds = {url: read_document.cached_kind(workspace, url) for url in urls}
+    return [u for u in urls if kinds[u] == "pdf" or (kinds[u] is None and u.lower().split("?")[0].endswith(".pdf"))]
+
+
+def downloads_record(workspace: Workspace) -> Path:
+    """The session's record of the PDF copies web research kept: {url: local_path}."""
+    return workspace.root / "downloads.json"
+
+
+def _download_cited_pdfs(workspace: Workspace, categories: list[str], country: str, reporter: Reporter) -> None:
+    urls = cited_pdfs(workspace, categories)
+    if not urls:
+        reporter.log("No PDFs among the sources the kept rows cite")
+        return
+    if len(urls) > CITED_PDF_LIMIT:
+        reporter.log(f"{len(urls)} PDFs cited; keeping copies of the first {CITED_PDF_LIMIT}")
+    rows = [{"url": u, "is_pdf": True} for u in urls[:CITED_PDF_LIMIT]]
+    source_discovery.download_pdfs(rows, str(workspace.downloads_dir), country, max_downloads=CITED_PDF_LIMIT)
+    record_path = downloads_record(workspace)
+    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else {}
+    for row in rows:
+        if row.get("local_path"):
+            reporter.add("pdfs_downloaded")
+            reporter.file(row["local_path"])
+            record[row["url"]] = row["local_path"]
+        elif row.get("discovery_status") == "Download failed":
+            reporter.failure(row["url"], f"download failed: {row.get('retrieval_error')}")
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+
+
 def _save_local_paths(workspace: Workspace, category: str, rows: list[dict]) -> None:
     """Write download results (local_path, status) back into the triaged list."""
     path = workspace.triaged_csv(category)
@@ -301,11 +348,17 @@ def _run(params: ResearchParams, workspace: Workspace, reporter: Reporter) -> di
         except Exception as error:
             reporter.failure(f"{category} web research", f"{type(error).__name__}: {error}")
 
-    # Download: only PDFs among the sources step 2 will actually read this run.
+    # Download: only PDFs among the sources step 2 will actually read this run, and for web
+    # research the PDFs the kept rows cite.
+    if reporter.cancelled():
+        return summary
     reporter.step("download", LABELS["download"])
     if not params.download_pdfs:
         reporter.log("Not downloading (PDFs are read in memory; turn on Download PDFs to keep copies)")
     else:
+        web_cats = [c for c in cats if _web(params, c)]
+        if web_cats:
+            _download_cited_pdfs(workspace, web_cats, params.country, reporter)
         for category in cats:
             if not workspace.source_list(category).exists() or _web(params, category):
                 continue

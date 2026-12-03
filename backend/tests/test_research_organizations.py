@@ -396,3 +396,102 @@ def test_chat_request_checks_only_new_names_and_at_most_max_checks(data_dir, mon
     assert ws.extractions_file("Organizations").read_text() == before
     wr.add_results(spec, ws, out["results"])
     assert len(json.loads(ws.extractions_file("Organizations").read_text())) == 3
+
+
+class StopAfter(wr.Reporter):
+    """A reporter whose user presses Stop after `checks` cancel checks."""
+
+    def __init__(self, checks: int):
+        super().__init__()
+        self.left = checks
+
+    def cancelled(self) -> bool:
+        self.left -= 1
+        return self.left < 0
+
+
+def test_waiting_on_parallel_work_ends_as_soon_as_stop_is_pressed():
+    import threading
+    import time
+    pressed = threading.Event()
+    reporter = wr.Reporter()
+    reporter.cancelled = pressed.is_set
+    threading.Timer(0.2, pressed.set).start()
+    started = time.monotonic()
+    with pytest.raises(wr.Stopped):
+        wr._run_parallel([lambda: time.sleep(5)], 2, reporter, "test")
+    assert time.monotonic() - started < 2.5  # did not wait for the 5-second call
+
+
+def test_stop_during_a_check_drops_it_before_the_model_call_and_caches_nothing(web):
+    ws = Workspace.for_country("Cambodia")
+    candidate = Candidate("Heifer International", origins={"sources"})
+    web["pages"] = {"https://www.heifer.org/cambodia": page(COUNTRY_PAGE)}
+    candidate.website = "https://www.heifer.org/cambodia"
+    web["answers"]["Heifer International"] = heifer_answer()
+    results = wr._verify_all(ro.SPEC, [candidate], ws, "Livestock", "model", "test-key", ["cattle"],
+                             StopAfter(2), True)
+    assert [r["status"] for r in results] == ["cancelled"]
+    assert web["asked"] == []  # stopped before the model was asked
+    assert wr.cached_check(ro.SPEC, ws, candidate, "Livestock", "model") is None
+
+
+def test_stop_while_finding_candidates_ends_the_sheet_with_nothing_new(web):
+    ws = Workspace.for_country("Cambodia")
+    web["listed"] = [Candidate("Heifer International", origins={"sources"})]
+    counts = run(ws, reporter=StopAfter(0))
+    assert counts["stopped"] and counts["candidates"] == 0
+    assert web["asked"] == []
+
+
+def test_web_run_keeps_copies_of_the_pdfs_kept_rows_cite(data_dir, monkeypatch):
+    import pipeline
+    import source_discovery
+    ws = Workspace.for_country("Cambodia")
+    key = pipeline.EXTRACTORS["Organizations"].items_key
+
+    def result(status, *urls):
+        return {"candidate": "X", "status": status, key: [{"evidence": [{"source_url": u} for u in urls]}]}
+
+    ws.extractions_file("Organizations").parent.mkdir(parents=True, exist_ok=True)
+    ws.extractions_file("Organizations").write_text(json.dumps([
+        result("verified", "https://a.org/report.pdf", "https://a.org/about"),
+        result("requires_verification", "https://b.org/plan.PDF?x=1"),
+        result("rejected", "https://c.org/other.pdf"),
+    ]))
+    asked = []
+
+    def download(rows, folder, country, max_mb=50, max_downloads=20):
+        asked.extend(r["url"] for r in rows)
+        for r in rows:
+            r["local_path"] = "downloads/" + r["url"].rsplit("/", 1)[-1]
+
+    monkeypatch.setattr(source_discovery, "download_pdfs", download)
+    reporter = wr.Reporter()
+    pipeline._download_cited_pdfs(ws, ["Organizations"], "Cambodia", reporter)
+    assert asked == ["https://a.org/report.pdf", "https://b.org/plan.PDF?x=1"]  # not the page, not the rejected row
+    assert reporter.counters["pdfs_downloaded"] == 2
+    assert set(json.loads(pipeline.downloads_record(ws).read_text())) == set(asked)
+
+
+def test_pages_that_could_not_be_opened_are_recorded_and_refusals_count_as_blocked(web, monkeypatch):
+    import httpx
+    ws = Workspace.for_country("Cambodia")
+    refused = "https://www.heifer.org/cambodia"
+    request = httpx.Request("GET", refused)
+    real = read_document.load_document
+
+    def load(workspace, url, local_file=None, use_cache=True):
+        if url == refused:
+            raise httpx.HTTPStatusError("403", request=request, response=httpx.Response(403, request=request))
+        return real(workspace, url, local_file, use_cache)
+
+    monkeypatch.setattr(read_document, "load_document", load)
+    candidate = Candidate("Heifer International", origins={"sources"})
+    candidate.website = refused
+    reporter = wr.Reporter()
+    wr._open(ws, refused, reporter, "Organizations")
+    wr._open(ws, "https://gone.example/page", reporter, "Projects")  # fake raises BlockedBySite for unknown pages
+    assert reporter.counters["documents_blocked"] == 2 and reporter.counters["links_unopened"] == 2
+    record = json.loads(wr.unopened_record(ws).read_text())
+    assert record[refused]["status"] == "blocked" and record[refused]["categories"] == ["Organizations"]

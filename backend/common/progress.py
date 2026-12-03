@@ -27,6 +27,7 @@ class Reporter:
         self.failures: list[dict] = []
         self.files: list[str] = []
         self.current_step: Optional[str] = None
+        self._seen: dict[str, set] = {}
 
     # Subclasses override these hooks; the base class only prints.
     def step(self, key: str, label: str) -> None:
@@ -41,6 +42,16 @@ class Reporter:
     def add(self, counter: str, amount: int = 1) -> None:
         with self._lock:
             self.counters[counter] = self.counters.get(counter, 0) + amount
+
+    def add_unique(self, counter: str, key: str) -> None:
+        """Count `key` once for this counter, however often it comes up (e.g. a link that
+        several candidates tried to open)."""
+        with self._lock:
+            seen = self._seen.setdefault(counter, set())
+            if key in seen:
+                return
+            seen.add(key)
+        self.add(counter)
 
     def failure(self, what: str, error: str) -> None:
         """A document or step failed; the pipeline carries on."""

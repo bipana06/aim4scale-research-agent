@@ -9,6 +9,7 @@ PDF has expired is fetched again from its URL if a later run needs to read it.
 """
 
 import csv
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +17,9 @@ from typing import Optional
 
 import common.paths as paths
 from common.paths import CATEGORIES, resolve_local_path
+from pipeline import downloads_record
 from read_document import load_results
+from web_research import unopened_record
 from app.services.sessions import workspace
 
 
@@ -61,6 +64,22 @@ def list_documents(session: dict) -> list[dict]:
             doc["error"] = result.get("error") or doc.get("error")
             doc["title"] = result.get("document_title") or doc.get("title")
             doc["kind"] = result.get("document_kind")
+    # Pages web research couldn't open while checking candidates.
+    unopened = unopened_record(ws)
+    if unopened.exists():
+        for url, info in json.loads(unopened.read_text(encoding="utf-8")).items():
+            doc = docs.setdefault(url, {"url": url, "title": "", "categories": [], "to_read": True,
+                                        "kind": "web research", **_file_info(None)})
+            if doc.get("status") in (None, "not read"):
+                doc.update(status=info["status"], error=info.get("error"))
+            doc["categories"] = list(dict.fromkeys(doc["categories"] + info.get("categories", [])))
+    # PDFs web research kept copies of (the ones its rows cite): listed with their local file.
+    record = downloads_record(ws)
+    if record.exists():
+        for url, local_path in json.loads(record.read_text(encoding="utf-8")).items():
+            doc = docs.setdefault(url, {"url": url, "title": "", "categories": [], "to_read": True,
+                                        "status": "read", "error": None, "kind": "pdf (cited)"})
+            doc.update(_file_info(resolve_local_path(session["country"], local_path)))
     return list(docs.values())
 
 

@@ -107,7 +107,8 @@ export default function Workspace() {
   if (!session) return <div className="page"><div className="loading-line" /></div>;
 
   const c = research?.counters ?? {};
-  const failedToOpen = (c.pages_failed ?? 0) + (c.documents_failed ?? 0);
+  // Each link that couldn't be opened, counted once (runs before this count existed: attempts).
+  const failedToOpen = c.links_unopened ?? (c.pages_failed ?? 0) + (c.documents_failed ?? 0);
   const status = running ? "running" : sessionStatus(session);
   const facts = FACTS.filter(([key]) => c[key]);
   const stats = [
@@ -153,7 +154,7 @@ export default function Workspace() {
               <span className="stat-value"><CountUp value={s.value} /></span>
               <span className="stat-note">
                 {s.key === "Sources"
-                  ? failedToOpen ? "pages or documents" : "every source opened"
+                  ? failedToOpen ? (failedToOpen === 1 ? "document" : "documents") : "every source opened"
                   : session.categories.includes(s.key as Category) ? "rows in the sheet" : "not researched yet"}
               </span>
             </motion.button>

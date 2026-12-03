@@ -288,13 +288,54 @@ def iati_projects(country_iso2: str, sector: str, terms: list[str], api_key: str
     query = f"recipient_country_code:{country_iso2} AND ({' OR '.join(conditions)})"
     data = _get_json(IATI_ACTIVITIES, {"q": query, "fl": ",".join(IATI_FIELDS), "rows": IATI_MAX_ROWS, "wt": "json"},
                      headers={"Ocp-Apim-Subscription-Key": api_key})
-    results = []
+    groups: dict[tuple, list[dict]] = {}
     for record in (data.get("response") or {}).get("docs", []):
         result = iati_result(record, sector, terms)
         if result:
-            results.append(result)
+            key = (_title_key(result["projects"][0]["project_name"]), _first(record.get("reporting_org_narrative")) or "")
+            groups.setdefault(key, []).append(result)
+    results = [_combine(group) for group in groups.values()]
     _drop_shared_links([r["projects"][0] for r in results])
     return results
+
+
+def _title_key(title: str) -> str:
+    return " ".join(re.findall(r"\w+", title.lower()))
+
+
+def _combine(results: list[dict]) -> dict:
+    """One registry result for IATI activities that share a title and publisher (a donor's
+    loans, grants and tranches of one project, or its "project" and "output" records). Every
+    identifier stays, with its own public page as evidence. Amounts are not added up: tranches
+    and loans of one programme overlap."""
+    if len(results) == 1:
+        return results[0]
+    # The project-level record leads (not an output or a later tranche), then the earliest start.
+    results = sorted(results, key=lambda r: ("OUTPUT" in (r["projects"][0]["project_id"] or "").upper(),
+                                             r["projects"][0].get("start_date") or "9999"))
+    lead = {**results[0], "projects": [dict(results[0]["projects"][0])]}
+    project = lead["projects"][0]
+    others = [r["projects"][0] for r in results[1:]]
+    project["project_id"] = "; ".join(dict.fromkeys(p["project_id"] for p in [project] + others))
+    for field in ("funders", "implementers", "locations"):
+        project[field] = list(dict.fromkeys(x for p in [project] + others for x in p.get(field) or []))
+    project["document_links"] = list(dict.fromkeys(u for p in [project] + others for u in p.get("document_links") or []))
+    starts = [p["start_date"] for p in [project] + others if p.get("start_date")]
+    ends = [p["end_date"] for p in [project] + others if p.get("end_date")]
+    project["start_date"] = min(starts) if starts else None
+    project["end_date"] = max(ends) if ends else None
+    if sum(1 for p in [project] + others if p.get("financing_amount")) > 1:
+        project.update(financing_amount=None, currency=None,
+                       financing_note=f"{len(results)} IATI activities (loans, grants or tranches); amounts not added up")
+    seen = {(e["field"], e["claim"], e["source_url"]) for e in project["evidence"]}
+    evidence = list(project["evidence"])
+    for p in others:
+        for e in p["evidence"]:
+            if e["field"] != "project_name" and (e["field"], e["claim"], e["source_url"]) not in seen:
+                seen.add((e["field"], e["claim"], e["source_url"]))
+                evidence.append(e)
+    project["evidence"] = evidence
+    return lead
 
 
 def _document_links(record: dict) -> list[str]:

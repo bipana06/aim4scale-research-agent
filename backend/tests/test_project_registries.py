@@ -168,3 +168,23 @@ def test_registry_rows_link_to_public_pages_and_the_publishers_documents():
     assert first["projects"][0]["document_links"] == [report]
     merged, _ = merge_projects.merge_projects([first])
     assert merged[0]["sources"] == [first["source_url"], report]
+
+
+def test_iati_activities_sharing_a_title_and_publisher_become_one_project(monkeypatch):
+    loan = {**IATI_ADB, "iati_identifier": "XM-DAC-46004-53038-001-LN1", "budget_value": [5000000],
+            "activity_date_type": ["2", "3"], "activity_date_iso_date": ["2021-03-01", "2026-12-31"]}
+    grant = {**IATI_ADB, "iati_identifier": "XM-DAC-46004-53038-001-GR2", "budget_value": [1000000],
+             "activity_date_type": ["2", "3"], "activity_date_iso_date": ["2020-06-15", "2028-06-30"],
+             "participating_org_narrative": ["Asian Development Bank", "Mongolian Agribusiness Agency"]}
+    other_publisher = {**IATI_ADB, "iati_identifier": "XM-OTHER-1", "reporting_org_narrative": ["UNDP"]}
+    monkeypatch.setattr(registries, "_get_json", lambda *a, **k: {"response": {"docs": [loan, grant, other_publisher]}})
+    results = registries.iati_projects("MN", "Livestock", TERMS, "key")
+    assert len(results) == 2  # same title from another publisher stays separate
+    project = results[0]["projects"][0]
+    assert project["project_id"] == "XM-DAC-46004-53038-001-GR2; XM-DAC-46004-53038-001-LN1"  # earliest first
+    assert (project["start_date"], project["end_date"]) == ("2020-06-15", "2028-06-30")
+    assert project["financing_amount"] is None and "not added up" in project["financing_note"]
+    assert "Mongolian Agribusiness Agency" in project["implementers"]
+    pages = {e["source_url"] for e in project["evidence"]}
+    assert pages == {registries.IATI_PUBLIC_PAGE + "XM-DAC-46004-53038-001-LN1",
+                     registries.IATI_PUBLIC_PAGE + "XM-DAC-46004-53038-001-GR2"}

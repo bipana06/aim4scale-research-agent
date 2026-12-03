@@ -24,6 +24,7 @@ import random
 import re
 import sys
 import threading
+from datetime import datetime, timezone
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field as dc_field
@@ -734,13 +735,105 @@ class BlockedBySite(RuntimeError):
     """A site refused to serve a document to the reader (HTTP 401/403)."""
 
 
+def cached_kind(workspace: Workspace, url: str) -> Optional[str]:
+    """"pdf" or "webpage" for a URL whose text an earlier read saved; None if not saved."""
+    link = _url_link(workspace, url)
+    if not link.exists():
+        return None
+    cached = _text_cache(workspace) / f"{link.read_text().strip()}.json"
+    try:
+        return json.loads(cached.read_text(encoding="utf-8")).get("kind")
+    except (OSError, ValueError):
+        return None
+
+
+# ─── Dead links: links that failed are remembered per country, so reruns don't wait on them ─
+
+DEAD_LINK_DAYS = 30          # a remembered failure is trusted this long, then the link is tried again
+DEAD_LINK_RETRY_HOURS = 6    # a link that failed less than this long ago isn't tried again (same run)
+DEAD_AT_ONCE = {"missing", "blocked"}  # 404/410 and 401/403: skipped after one failure
+_dead_lock = threading.Lock()
+_dead_links: dict[Path, dict] = {}
+
+
+class DeadLink(RuntimeError):
+    """A link remembered as failing; not requested again (see DEAD_LINK_DAYS)."""
+
+
+def _dead_file(workspace: Workspace) -> Path:
+    return workspace.country_root / "cache" / "dead_links.json"
+
+
+def _dead_entries(path: Path) -> dict:
+    """The country's dead-link list (call with _dead_lock held)."""
+    if path not in _dead_links:
+        try:
+            _dead_links[path] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            _dead_links[path] = {}
+    return _dead_links[path]
+
+
+def _failure_kind(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        return "missing" if code in (404, 410) else "blocked" if code in BLOCKED_CODES else "server error"
+    if isinstance(error, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(error, httpx.TransportError):
+        return "unreachable"
+    return "unreadable"
+
+
+def _hours_since(iso: str) -> float:
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 3600
+
+
+def known_dead(workspace: Workspace, url: str) -> Optional[dict]:
+    """The remembered failure that means this link should not be requested now, or None.
+    Missing pages and refusing sites count at once; other failures (timeouts, unreachable,
+    server errors) once more in a later run, so a passing network problem isn't remembered."""
+    with _dead_lock:
+        entry = _dead_entries(_dead_file(workspace)).get(url)
+    if not entry:
+        return None
+    age = _hours_since(entry["last"])
+    if age > DEAD_LINK_DAYS * 24:
+        return None
+    if entry["kind"] in DEAD_AT_ONCE or entry["count"] >= 2 or age < DEAD_LINK_RETRY_HOURS:
+        return entry
+    return None
+
+
+def _remember_link(workspace: Workspace, url: str, error: Optional[Exception]) -> None:
+    """Record a failed read (error) or forget the link after a successful one (None)."""
+    path = _dead_file(workspace)
+    with _dead_lock:
+        entries = _dead_entries(path)
+        if error is None:
+            if entries.pop(url, None) is None:
+                return
+        else:
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            earlier = entries.get(url)
+            # Failures within the same few hours (one run) count once.
+            again = earlier is not None and _hours_since(earlier["last"]) >= DEAD_LINK_RETRY_HOURS \
+                and _hours_since(earlier["last"]) <= DEAD_LINK_DAYS * 24
+            entries[url] = {"kind": _failure_kind(error), "reason": f"{type(error).__name__}: {error}"[:300],
+                            "count": (earlier["count"] + 1) if again else 1,
+                            "first": earlier["first"] if again else now_iso, "last": now_iso}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = None,
                   use_cache: bool = True) -> dict:
     """read_document() with a per-country text cache, adding "content_hash".
 
     The parsed pages are kept in cache/text/<hash>.json and each URL points to its hash, so
     a document is downloaded and parsed once however many categories or sessions read it.
-    Extracted text is kept when downloaded PDFs expire.
+    Extracted text is kept when downloaded PDFs expire. Links that failed are remembered
+    (see known_dead) and not requested again: BlockedBySite or DeadLink is raised instead.
     """
     folder = _text_cache(workspace)
     link = _url_link(workspace, url)
@@ -748,7 +841,19 @@ def load_document(workspace: Workspace, url: str, local_file: Optional[Path] = N
         cached = folder / f"{link.read_text().strip()}.json"
         if cached.exists():
             return json.loads(cached.read_text(encoding="utf-8"))
-    document = read_document(url, local_file)
+    web = local_file is None and url.startswith(("http://", "https://"))
+    dead = known_dead(workspace, url) if web and use_cache else None
+    if dead:
+        message = f"failed before ({dead['kind']}, {dead['last'][:10]}); not requested again: {dead['reason']}"
+        raise BlockedBySite(message) if dead["kind"] == "blocked" else DeadLink(message)
+    try:
+        document = read_document(url, local_file)
+    except Exception as error:
+        if web:
+            _remember_link(workspace, url, error)
+        raise
+    if web:
+        _remember_link(workspace, url, None)
     document["content_hash"] = content_hash(document["pages"])
     if any(str(p["text"]).strip() for p in document["pages"]):  # never cache an empty read
         link.parent.mkdir(parents=True, exist_ok=True)
