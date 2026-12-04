@@ -4,6 +4,7 @@ import { useParams } from "react-router-dom";
 import { api, Category, CATEGORY_LABELS, Job, Message, Session } from "../api";
 import { useSessions } from "../App";
 import Chat from "../components/Chat";
+import Contours from "../components/Contours";
 import Documents from "../components/Documents";
 import ResultsTable from "../components/ResultsTable";
 import { Stop } from "../components/icons";
@@ -97,7 +98,9 @@ export default function Workspace() {
   const c = research?.counters ?? {};
   // Each link that couldn't be opened, counted once (runs before this count existed: attempts).
   const failedToOpen = c.links_unopened ?? (c.pages_failed ?? 0) + (c.documents_failed ?? 0);
-  const status = running ? "running" : sessionStatus(session);
+  // The history list's entry knows the last job's outcome (e.g. stopped); the detail may not.
+  const listed = sessions.find((s) => s.id === session.id);
+  const status = running ? "running" : sessionStatus(listed ?? session);
   const stats = [
     { key: "Organizations" as Tab, label: "Organizations", value: counts.Organizations ?? 0, tone: "green" },
     { key: "Projects" as Tab, label: "Projects", value: counts.Projects ?? 0, tone: "blue" },
@@ -108,10 +111,12 @@ export default function Workspace() {
   return (
     <div className="workspace" style={{ "--agent-w": `${agentWidth}px` } as CSSProperties}>
       <motion.section className="ws-main" key={session.id} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.25 }}>
+        <div className="overview">
         <header className="ws-header">
+          <Contours layout="corner" />
           <div>
             <div className="title-row">
-              <h1>{sessionName(sessions.find((s) => s.id === session.id) ?? session)}</h1>
+              <h1>{sessionName(listed ?? session)}</h1>
               <StatusPill status={status} />
             </div>
             <div className="ws-sub">
@@ -135,8 +140,7 @@ export default function Workspace() {
           {stats.map((s, i) => (
             <motion.button key={s.label} className={`stat ${s.tone}`} onClick={() => setTab(s.key)}
                            initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}
-                           transition={{ duration: 0.3, delay: i * 0.05, ease: [0.22, 1, 0.36, 1] }}
-                           whileHover={{ y: -2 }}>
+                           transition={{ duration: 0.3, delay: i * 0.05, ease: [0.22, 1, 0.36, 1] }}>
               <span className="stat-label">{s.label}</span>
               <span className="stat-value"><CountUp value={s.value} /></span>
               <span className="stat-note">
@@ -146,6 +150,7 @@ export default function Workspace() {
               </span>
             </motion.button>
           ))}
+        </div>
         </div>
 
         <div className="sheet">

@@ -36,11 +36,10 @@ export function StatusBadge({ status }: { status: string }) {
   return <StatusPill status={status} />;
 }
 
+/** The day only, e.g. "Dec 3". */
 export function shortDate(iso?: string | null): string {
   if (!iso) return "";
-  const d = new Date(iso);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", " +
-    d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 /** Just the time of day, e.g. "5:21 PM" (chat messages). */

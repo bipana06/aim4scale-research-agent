@@ -1,6 +1,7 @@
 // "About this agent": a short guide for the people who use the app (not developers).
 import { motion } from "framer-motion";
 import { Link } from "react-router-dom";
+import Contours from "../components/Contours";
 import { rise } from "../components/ui";
 
 const SHEETS = [
@@ -34,12 +35,22 @@ const TIPS = [
 export default function About() {
   return (
     <div className="page">
+      <header className="hero">
+        <Contours layout="corner" />
+        <motion.div className="page-inner" {...rise}>
+          <h1>About this agent</h1>
+          <p className="lede">
+            The Country Research Agent helps with country assessments. Give it a country and a sector, and it gathers
+            what public sources say into three sheets. Every entry links to where it came from, so you can check it.
+          </p>
+          <p className="hero-tag">
+            Part of AIM for Scale's{" "}
+            <a href="https://aimforscale.org/innovation-packages/livestock_productivity/" target="_blank" rel="noreferrer">Integrated Solutions for Livestock Productivity</a>{" "}
+            innovation package.
+          </p>
+        </motion.div>
+      </header>
       <motion.div className="page-inner about" {...rise}>
-        <h1>About this agent</h1>
-        <p className="lede">
-          The Country Research Agent helps with country assessments. Give it a country and a sector, and it gathers
-          what public sources say into three sheets. Every entry links to where it came from, so you can check it.
-        </p>
 
         <section>
           <h2>What you get</h2>
@@ -79,6 +90,9 @@ export default function About() {
             <li><strong>Sources</strong> lists every page and document the research used, and those it couldn't open.</li>
             <li><strong>Ask Agent</strong> answers questions about the sheets, like "Which projects end in 2025?", and can write short summaries. It can also check a name or look for more entries; it always asks before doing that, since it takes extra searches.</li>
             <li><strong>Export to Excel</strong> downloads all sheets or just the ones you choose, including your edits.</li>
+            <li><strong>PDF copies</strong>: tick "Keep copies of the PDFs the rows cite" under Advanced when you start
+              research. Once it finishes, the <strong>Sources</strong> tab of the research table (center panel) has a
+              <strong> Download PDFs (.zip)</strong> button, and a download link next to each PDF. Copies are kept for 15 days.</li>
             <li><strong>Stop research</strong> ends a run early. What was already found is kept.</li>
           </ul>
         </section>

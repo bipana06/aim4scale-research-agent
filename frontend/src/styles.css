@@ -6,10 +6,12 @@
   --faint: #9aa29d;
   --line: #e5e7e3;
   --line-strong: #d5d9d4;
-  --accent: #2f5d3a;          /* the workbook's dark green */
-  --accent-dark: #264c30;
-  --accent-soft: #e8f0ea;
-  --accent-tint: #f2f7f3;
+  --accent: #005949;          /* AIM for Scale's teal (from the logo) */
+  --accent-dark: #00473a;
+  --accent-soft: #e1efea;
+  --accent-tint: #f0f7f4;
+  --lime: #B3D235;            /* the logo's lime */
+  --hero: radial-gradient(ellipse at 85% 0%, #0a7360 0%, #005949 45%, #00443a 100%);
   --blue: #2a5bb8;
   --blue-soft: #edf3fc;
   --amber: #a15c00;
@@ -135,6 +137,14 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 
 /* ─── New research ─────────────────────────────────────────────────────────────────────── */
 .page { padding: 40px 48px; overflow-y: auto; height: 100%; }
+.hero { position: relative; overflow: hidden; margin: -40px -48px 32px; padding: 46px 48px 40px; background: var(--hero); color: #fff; }
+.hero .page-inner { position: relative; }
+.hero .contours { color: rgba(179, 210, 53, .3); }
+.hero .lede { color: rgba(255, 255, 255, .82); margin-bottom: 0; }
+.hero .inline-link { color: var(--lime); }
+.hero-tag { margin: 14px 0 0; display: inline-block; font-size: 13px; color: rgba(255, 255, 255, .85); background: rgba(255, 255, 255, .1);
+  border: 1px solid rgba(179, 210, 53, .45); border-radius: 999px; padding: 5px 14px; }
+.hero-tag a { color: var(--lime); font-weight: 600; }
 .page-inner { max-width: 760px; margin: 0 auto; }
 .lede { color: var(--muted); font-size: 15px; line-height: 1.55; margin: 10px 0 24px; max-width: 680px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; box-shadow: var(--shadow); }
@@ -159,8 +169,20 @@ label.check input { width: auto; accent-color: var(--accent); }
 
 /* ─── Workspace ────────────────────────────────────────────────────────────────────────── */
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) var(--agent-w, 380px); height: 100vh; }
-.ws-main { overflow-y: auto; padding: 28px 28px 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.ws-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.ws-main { overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+  background: linear-gradient(180deg, #e4f0eb 0%, #eef4f0 260px, #f3f5f1 100%); }
+/* The heading and the number cards share one card; the sheet is its own card below. */
+.overview { flex: none; background: #fff; border: 1px solid #d5e6df; border-radius: 14px; overflow: hidden; box-shadow: 0 4px 16px rgba(0, 60, 50, .07); }
+.overview .ws-header { border-radius: 0; box-shadow: none; }
+.overview .stats { padding: 12px; }
+.ws-header { position: relative; overflow: hidden; display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  padding: 20px 22px; border-radius: var(--radius); background: var(--hero); color: #fff; box-shadow: 0 6px 20px rgba(0, 60, 50, .15); }
+.ws-header > div { position: relative; }
+.ws-header .contours { color: rgba(179, 210, 53, .28); }
+.ws-header .ws-sub { color: rgba(255, 255, 255, .78); }
+.ws-header .status-green { background: var(--lime); color: #00332b; }
+.ws-header .status-grey { background: rgba(255, 255, 255, .16); color: #fff; }
+.ws-header .status-blue { background: #fff; }
 .ws-sub { color: var(--muted); margin-top: 6px; font-size: 13.5px; }
 .ws-actions { display: flex; align-items: center; gap: 8px; }
 .stop-button { color: var(--bad); border-color: #efc9c5; background: #fff; }
@@ -266,7 +288,7 @@ blockquote { margin: 4px 0 0; padding: 6px 12px; border-left: 3px solid var(--ac
 .progress { display: flex; align-items: center; gap: 10px; margin: 12px 0 6px; }
 .bar { flex: 1; height: 6px; background: #e9ece8; border-radius: 99px; overflow: hidden; }
 .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
-.bar-fill.running { background: linear-gradient(90deg, var(--accent), #4f8a5d, var(--accent)); background-size: 200% 100%; animation: flow 1.6s linear infinite; }
+.bar-fill.running { background: linear-gradient(90deg, var(--accent), #2f9a7f, var(--accent)); background-size: 200% 100%; animation: flow 1.6s linear infinite; }
 @keyframes flow { to { background-position: -200% 0; } }
 .progress-count { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
 .steps-toggle { color: var(--muted); font-size: 12px; padding: 2px 0; border: none; background: none; }
@@ -296,7 +318,7 @@ blockquote { margin: 4px 0 0; padding: 6px 12px; border-left: 3px solid var(--ac
 .agent-icon { width: 84%; height: 84%; object-fit: contain; display: block; }
 .msg-body { white-space: pre-wrap; line-height: 1.5; min-width: 0; }
 .msg-time { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; margin-top: 4px; }
-.notice { align-self: center; text-align: center; background: var(--accent-tint); color: var(--accent); border: 1px solid #dbe8de; padding: 10px 14px; border-radius: 10px; font-size: 12.5px; line-height: 1.45; max-width: 92%; }
+.notice { align-self: center; text-align: center; background: var(--accent-tint); color: var(--accent); border: 1px solid #cfe4dc; padding: 10px 14px; border-radius: 10px; font-size: 12.5px; line-height: 1.45; max-width: 92%; }
 .notice.bad { background: var(--bad-soft); color: var(--bad); border-color: #f3cfcb; }
 .typing { display: inline-flex; gap: 4px; padding: 8px 0; }
 .typing span { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
@@ -402,14 +424,17 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
   background: radial-gradient(ellipse at 50% 40%, #00705c 0%, #005949 45%, #003a30 100%); }
 .login .contours { color: rgba(179, 210, 53, .22); }
 .login .contours path.index { stroke: rgba(255, 255, 255, .16); }
-.login-card { position: relative; width: min(380px, 100%); background: #fff; border-radius: 16px; padding: 30px 28px 22px;
-  box-shadow: 0 24px 60px rgba(0, 30, 24, .35), 0 2px 6px rgba(0, 30, 24, .2); display: flex; flex-direction: column; gap: 14px; }
-.login-logo { height: 44px; width: auto; align-self: flex-start; }
-.login-card h1 { font-size: 21px; margin-top: 4px; }
-.login-card p { margin: -8px 0 4px; color: var(--muted); }
+.login-card { position: relative; width: min(460px, 100%); background: #fff; border-radius: 18px; padding: 42px 40px 28px;
+  box-shadow: 0 24px 60px rgba(0, 30, 24, .35), 0 2px 6px rgba(0, 30, 24, .2); display: flex; flex-direction: column; gap: 16px; }
+.login-logo { height: 56px; width: auto; align-self: flex-start; }
+.login-card h1 { font-size: 25px; margin-top: 8px; }
+.login-card input { padding: 11px 12px; font-size: 15px; }
+.login-card p { margin: -8px 0 0; color: var(--muted); }
+.login-package { font-size: 12.5px; line-height: 1.5; color: #3d5a50; background: #f1f8e0; border: 1px solid #dcebb0; border-radius: 10px; padding: 8px 12px; }
+.login-package a { color: var(--accent); font-weight: 600; }
 .login-card input { width: 100%; }
 .login-error { color: var(--bad); background: var(--bad-soft); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
-.login-button { justify-content: center; padding: 11px; border: none; border-radius: 10px; font-weight: 650; font-size: 14.5px;
+.login-button { justify-content: center; padding: 13px; border: none; border-radius: 10px; font-weight: 650; font-size: 14.5px;
   background: #B3D235; color: #00332b; }
 .login-button:hover:not(:disabled) { background: #a3c225; }
 .login-button:disabled { opacity: .55; }

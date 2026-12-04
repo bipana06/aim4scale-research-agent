@@ -33,6 +33,11 @@ export default function Login({ onSignedIn }: { onSignedIn: () => void }) {
         <img src="/aim-logo.svg" alt="AIM for Scale" className="login-logo" />
         <h1>Country research agent</h1>
         <p>Sign in to see and run country research.</p>
+        <div className="login-package">
+          Supports AIM for Scale's{" "}
+          <a href="https://aimforscale.org/innovation-packages/livestock_productivity/" target="_blank" rel="noreferrer">Integrated Solutions for Livestock Productivity</a>{" "}
+          innovation package
+        </div>
         <label className="field">
           <span className="field-label">Password</span>
           <input type="password" autoFocus autoComplete="current-password" value={password}

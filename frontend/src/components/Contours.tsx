@@ -27,15 +27,18 @@ const LAYOUTS: Record<string, Hill[]> = {
     { x: 180, y: 760, rings: 14, step: 36, seed: 2.1 },
     { x: 760, y: 980, rings: 9, step: 40, seed: 4.2 },
   ],
+  // Wide, short headers: hills along the top edge.
   corner: [
-    { x: 1260, y: 60, rings: 14, step: 30, seed: 1.2 },
+    { x: 1250, y: 110, rings: 12, step: 30, seed: 1.2 },
+    { x: 560, y: 330, rings: 8, step: 34, seed: 3.4 },
   ],
 };
 
 export default function Contours({ layout = "full", className = "" }: { layout?: keyof typeof LAYOUTS; className?: string }) {
   const hills = useMemo(() => LAYOUTS[layout].map(rings), [layout]);
   return (
-    <svg className={"contours " + className} viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <svg className={"contours " + className} viewBox="0 0 1440 900"
+         preserveAspectRatio={layout === "corner" ? "xMaxYMin slice" : "xMidYMid slice"} aria-hidden="true">
       {hills.map((paths, h) => (
         <g key={h} className={`contour-hill hill-${h}`}>
           {paths.map((d, i) => <path key={i} d={d} className={i % 4 === 3 ? "index" : ""} />)}
