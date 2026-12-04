@@ -75,6 +75,20 @@ def test_iati_relevance_from_title_or_sector_share():
     assert relevance(title_narrative=["Feed 80 Homeless People"]) is None          # "feed" alone is not livestock
 
 
+def test_global_programmes_with_a_small_sector_tag_are_dropped():
+    def result(**record):
+        return registries.iati_result({"iati_identifier": "X-1", "title_narrative": ["Programme"],
+                                       "sector_code": ["31163", "25010"], "sector_percentage": [4, 96], **record},
+                                      "Livestock", TERMS, "MN")
+    many = [f"C{i}" for i in range(79)] + ["MN"]
+    assert result(recipient_country_code=many) is None                             # 80 countries
+    assert result(recipient_country_code=["MN", "CN"], recipient_country_percentage=[1, 99]) is None
+    assert result(recipient_country_code=["MN", "CN"], recipient_country_percentage=[60, 40]) is not None
+    assert result(recipient_country_code=["MN"]) is not None                       # country work, kept (indirect)
+    # A livestock project in many countries is still kept: the title says it.
+    assert result(recipient_country_code=many, title_narrative=["Regional Livestock Programme"]) is not None
+
+
 def test_iati_activity_uses_actual_dates_and_never_adds_up_budgets():
     project = registries.iati_result(IATI_ADB, "Livestock", TERMS)["projects"][0]
     assert project["relevance"] == "direct"                # DAC livestock sector code

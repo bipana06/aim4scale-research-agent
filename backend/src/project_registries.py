@@ -74,7 +74,7 @@ IATI_FIELDS = [
     "participating_org_narrative", "participating_org_role", "activity_status_code",
     "activity_date_type", "activity_date_iso_date", "budget_value", "budget_value_currency",
     "default_currency", "sector_code", "sector_narrative", "sector_percentage", "sector_vocabulary",
-    "recipient_country_code", "document_link_url",
+    "recipient_country_code", "recipient_country_percentage", "document_link_url",
 ]
 IATI_MAX_ROWS = 100
 # Public pages for the links in the sheet: the API URLs need a key (IATI) or show raw JSON.
@@ -83,6 +83,11 @@ WORLD_BANK_PAGE = "https://projects.worldbank.org/en/projects-operations/project
 MAX_DOCUMENT_LINKS = 3  # the publisher's own documents or project pages kept per IATI activity
 SHARED_LINK_LIMIT = 3   # a link given by more activities than this is boilerplate (general conditions etc.)
 MAIN_SHARE_PERCENT = 20  # sector share (%) from which the sector counts as a main component
+# An "indirect" activity spread over many countries is a global programme (e.g. a donor's
+# private-sector fund in 80 countries), not country work: dropped when it lists more than
+# MAX_INDIRECT_COUNTRIES recipient countries or gives the country under MIN_COUNTRY_SHARE %.
+MAX_INDIRECT_COUNTRIES = 5
+MIN_COUNTRY_SHARE = 10
 # Sector words too ambiguous to mark a title on their own ("Feed 80 homeless people").
 # "animal feed" still matches through "animal".
 AMBIGUOUS_TITLE_TERMS = {"feed"}
@@ -290,7 +295,7 @@ def iati_projects(country_iso2: str, sector: str, terms: list[str], api_key: str
                      headers={"Ocp-Apim-Subscription-Key": api_key})
     groups: dict[tuple, list[dict]] = {}
     for record in (data.get("response") or {}).get("docs", []):
-        result = iati_result(record, sector, terms)
+        result = iati_result(record, sector, terms, country_iso2)
         if result:
             key = (_title_key(result["projects"][0]["project_name"]), _first(record.get("reporting_org_narrative")) or "")
             groups.setdefault(key, []).append(result)
@@ -386,13 +391,25 @@ def _iati_sector_share(record: dict, sector: str) -> tuple[Optional[float], bool
     return sum(_amount(p) or 0 for c, p in zip(sector_codes, percentages) if c in codes), tagged
 
 
-def iati_result(record: dict, sector: str, terms: list[str]) -> Optional[dict]:
+def _global_programme(record: dict, country_code: str) -> bool:
+    """The activity covers many countries, or gives this country only a small share of it."""
+    countries = [str(c).upper() for c in _as_list(record.get("recipient_country_code"))]
+    if len(countries) > MAX_INDIRECT_COUNTRIES:
+        return True
+    shares = _as_list(record.get("recipient_country_percentage"))
+    if len(countries) > 1 and len(shares) == len(countries) and country_code.upper() in countries:
+        share = _amount(shares[countries.index(country_code.upper())]) or 0
+        return share < MIN_COUNTRY_SHARE
+    return False
+
+
+def iati_result(record: dict, sector: str, terms: list[str], country_code: str = "") -> Optional[dict]:
     """One IATI activity -> a registry result, or None if it isn't a sector project."""
     identifier, name = _first(record.get("iati_identifier")), _first(record.get("title_narrative"))
     if not identifier or not name:
         return None
     relevance = classify(name, terms, *_iati_sector_share(record, sector))
-    if relevance is None:
+    if relevance is None or (relevance == "indirect" and _global_programme(record, country_code)):
         return None
 
     url = IATI_PUBLIC_PAGE + quote(identifier, safe="")

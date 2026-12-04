@@ -48,8 +48,8 @@ DIGITAL_GROUPS = [
      "query": "AI chatbot farmers advisory"},
     {"key": "government", "label": "Government information systems",
      "ask": "government {sector} information systems: animal identification and traceability, disease "
-            "surveillance and reporting, livestock registries and census databases",
-     "query": "livestock information system animal disease surveillance database"},
+            "surveillance and reporting, {sector} registries and census databases",
+     "query": "{sector} information system animal disease surveillance database"},
     {"key": "vet", "label": "Tools for vets and animal health workers",
      "ask": "digital tools for veterinarians and animal health workers: case reporting apps, "
             "telemedicine, e-learning",
@@ -59,13 +59,13 @@ DIGITAL_GROUPS = [
      "query": "{sector} market price platform farmers online"},
     {"key": "farm", "label": "Feed, ration and farm management tools",
      "ask": "digital feed and ration formulation tools, farm management and record-keeping apps for {sector}",
-     "query": "feed ration app farm management livestock"},
+     "query": "feed ration app farm management {sector}"},
     {"key": "data", "label": "Databases and data platforms",
      "ask": "databases, dashboards and data platforms with {sector} data (statistics, surveys, census)",
      "query": "{sector} statistics database dashboard"},
     {"key": "finance", "label": "Digital finance and insurance",
      "ask": "digital finance, payments, credit or insurance services for {sector} farmers",
-     "query": "livestock insurance digital finance farmers"},
+     "query": "{sector} insurance digital finance farmers"},
 ]
 
 # Which theme each tool type covers (for the gap round).
@@ -86,6 +86,9 @@ class ToolAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["confirmed", "not_confirmed"]
     reason: str = Field(description="One sentence: why")
+    country_not_shown: bool = Field(False, description=(
+        "With not_confirmed: true only if the reason is that these sources don't show its work in the "
+        "country (e.g. only global or other countries' pages); false for any other reason"))
     name: str = Field(description='Name with acronym if given, e.g. "Livestock Information System (LIS)"')
     tool_type: Optional[ToolType] = None
     description: Optional[str] = Field(None, description="What it does, in one or two sentences")

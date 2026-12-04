@@ -495,3 +495,60 @@ def test_pages_that_could_not_be_opened_are_recorded_and_refusals_count_as_block
     assert reporter.counters["documents_blocked"] == 2 and reporter.counters["links_unopened"] == 2
     record = json.loads(wr.unopened_record(ws).read_text())
     assert record[refused]["status"] == "blocked" and record[refused]["categories"] == ["Organizations"]
+
+
+def test_general_contacts_must_be_given_for_the_country():
+    def check(phone, email, pages):
+        data = {"contact_details": {"email": email, "phone": phone, "website": None}, "contact_people": []}
+        text = "\n".join(t for _, t in pages)
+        dropped = ro.check_contacts(data, text, [u for u, _ in pages], pages, "Mongolia")
+        return data["contact_details"], dropped
+
+    headquarters = [("https://alinea.example/contact", "Head office, Calgary. Call 403-253-5298 or info@alinea.example")]
+    details, dropped = check("403-253-5298", "info@alinea.example", headquarters)
+    assert details["phone"] is None and details["email"] is None
+    assert any("not given for Mongolia" in d for d in dropped)
+
+    office = [("https://ngo.example/contact",
+               "Our Mongolia office: Peace Avenue, Ulaanbaatar. Tel (+976) 9901-7633, mongolia@ngo.example")]
+    details, _ = check("+976 99017633", "mongolia@ngo.example", office)
+    assert details["phone"] == "+976 99017633" and details["email"] == "mongolia@ngo.example"
+
+    country_page = [("https://ngo.example/mongolia/contact", "Tel 7013 0324")]  # the page is about the country
+    assert check("7013-0324", None, country_page)[0]["phone"] == "7013-0324"
+
+
+def test_rejection_for_no_country_evidence_searches_and_decides_again(web, monkeypatch):
+    """Its own site mentions the country only in passing, so no search was spent; the model
+    rejects for lack of country evidence, so the name is searched with the country and asked again."""
+    ws = Workspace.for_country("Cambodia")
+    home = "https://www.heifer.org/"
+    web["listed"] = [Candidate("Heifer International", "NGO", website=home, origins={"sources"})]
+    web["pages"] = {home: page("Heifer International works in 21 countries, from Cambodia to Kenya, on cattle."),
+                    "https://www.heifer.org/cambodia": page(COUNTRY_PAGE)}
+    web["results"] = [{"link": "https://www.heifer.org/cambodia", "title": "Heifer Cambodia",
+                       "snippet": "Heifer International in Cambodia"}]
+    searches = []
+    monkeypatch.setattr(wr, "serpapi_search", lambda query, *a, **k: searches.append(query) or list(web["results"]))
+    answers = [heifer_answer(decision="not_confirmed", reason="Only global pages", country_not_shown=True),
+               heifer_answer(evidence=[{"claim": "Supports cattle farmers in Cambodia", "source": 2,  # the searched page
+                                        "supporting_text": "Heifer International Cambodia supports smallholder cattle"}])]
+    monkeypatch.setattr(wr, "ask_assessment", lambda *a: answers.pop(0))
+
+    counts = run(ws)
+    assert len(searches) == 1 and "Cambodia" in searches[0]
+    assert counts["verified"] == 1
+    [result] = json.loads(ws.extractions_file("Organizations").read_text())
+    assert result["rechecked"] and "https://www.heifer.org/cambodia" in result["pages"]
+
+
+def test_rejection_for_other_reasons_is_not_searched_again(web, monkeypatch):
+    ws = Workspace.for_country("Cambodia")
+    home = "https://www.heifer.org/"
+    web["listed"] = [Candidate("Heifer International", "NGO", website=home, origins={"sources"})]
+    web["pages"] = {home: page("Heifer International in Cambodia runs a bank.")}
+    searches = []
+    monkeypatch.setattr(wr, "serpapi_search", lambda query, *a, **k: searches.append(query) or [])
+    web["answers"]["Heifer International"] = heifer_answer(decision="not_confirmed", reason="Banking only")
+    assert run(ws)["verified"] == 0
+    assert searches == []

@@ -103,6 +103,9 @@ class ProjectAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["confirmed", "not_confirmed", "out_of_period"]
     reason: str = Field(description="One sentence: why")
+    country_not_shown: bool = Field(False, description=(
+        "With not_confirmed: true only if the reason is that these sources don't show its work in the "
+        "country (e.g. only global or other countries' pages); false for any other reason"))
     project_name: str
     project_id: Optional[str] = Field(None, description='Donor ID with the donor as written, e.g. "World Bank P180535"')
     category: Optional[str] = Field(None, description='Short theme, e.g. "Animal health; vaccination"')

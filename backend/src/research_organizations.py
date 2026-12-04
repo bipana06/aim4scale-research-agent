@@ -17,6 +17,7 @@ Run from backend/ (uses the session's discovered sources, if any):
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Literal, Optional
@@ -80,6 +81,9 @@ class Assessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["confirmed", "not_confirmed"]
     reason: str = Field(description="One sentence: why")
+    country_not_shown: bool = Field(False, description=(
+        "With not_confirmed: true only if the reason is that these sources don't show its work in the "
+        "country (e.g. only global or other countries' pages); false for any other reason"))
     organization_name: str
     organization_type: Optional[OrganizationType] = None
     relevance: Optional[Literal["direct", "indirect"]] = None
@@ -128,6 +132,24 @@ def _in_country_person(name: str, pages: list[tuple[str, str]], country: str) ->
     return False
 
 
+def _near_country(pattern: str, pages: list[tuple[str, str]], country: str) -> bool:
+    """True if a page shows the value (a regex) close to the country's name, or the page itself
+    is about the country (its URL names it). Keeps a country office's number, drops a
+    headquarters' number given on its global contact page."""
+    place = country.lower()
+    for url, text in pages:
+        flat = " ".join(text.lower().split())
+        for match in re.finditer(pattern, flat):
+            if place in url.lower() or place in flat[max(0, match.start() - PERSON_WINDOW): match.end() + PERSON_WINDOW]:
+                return True
+    return False
+
+
+def _phone_pattern(phone: str) -> str:
+    """The phone's digits in order, allowing spaces, dashes, dots or brackets between them."""
+    return r"\D{0,3}".join(_digits(phone))
+
+
 def check_contacts(assessment: dict, page_text: str, page_urls: list[str],
                    pages: Optional[list[tuple[str, str]]] = None, country: str = "") -> list[str]:
     """Drop every contact value that does not appear in the pages read, and contact people not
@@ -146,6 +168,14 @@ def check_contacts(assessment: dict, page_text: str, page_urls: list[str],
         if not site:
             dropped.append(f"website {details['website']}")
         details["website"] = site
+    # The organization's general email and phone must be its office in the country.
+    if pages and country:
+        if details.get("email") and not _near_country(re.escape(details["email"].lower()), pages, country):
+            dropped.append(f"email {details['email']} (not given for {country})")
+            details["email"] = None
+        if details.get("phone") and not _near_country(_phone_pattern(details["phone"]), pages, country):
+            dropped.append(f"phone {details['phone']} (not given for {country})")
+            details["phone"] = None
     people = []
     for person in assessment["contact_people"]:
         if " ".join(person["name"].lower().split()) not in " ".join(lowered.split()):

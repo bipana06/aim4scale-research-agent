@@ -14,6 +14,7 @@ const FACTS: [string, string][] = [
   ["web_verified", "Verified"],
   ["web_requires_verification", "Need verification"],
   ["web_rejected", "Not confirmed"],
+  ["web_rechecked", "Searched again for the country"],
   ["registry_projects", "Registry projects"],
   ["pages_opened", "Pages opened"],
   ["documents_processed", "Documents read"],

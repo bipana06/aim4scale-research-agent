@@ -72,6 +72,7 @@ GAP_EXTRA = 20                # the gap round may check this many more
 CANDIDATE_CACHE_DAYS = 30     # a country's candidate list is reused this long (refresh to ask again)
 CACHE_MATCH_MIN = 6           # a cached check is reused for a name sharing a key this long (not bare acronyms)
 PAGES_PER_CANDIDATE = 3       # pages opened per candidate, besides an organization's contact page
+RECHECK_PAGES = 2             # extra pages a "not shown in the country" rejection may open from its search
 PDF_PAGES_PER_DOCUMENT = 3    # pages of a PDF skimmed: those naming the candidate
 EXCERPT_CHARS = 9_000         # most text sent per page (~2k tokens)
 SNIPPET_BATCH = 60            # search results per name-listing call
@@ -703,6 +704,9 @@ Use ONLY the sources above; never add facts from memory.
 
 {spec.instructions(candidate.name, country, sector)}
 
+country_not_shown: true only when you answer not_confirmed because these sources don't show
+its work in {country} (they cover it globally or in other countries); false otherwise.
+
 evidence: 1-4 items. Each has a claim, the number of its source and supporting_text copied
 exactly from that source (one continuous passage, no "...", no changed words). At least one
 should show it in {country}."""
@@ -871,6 +875,7 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
     opened: list[dict] = []
     seen: set = set()
     tried_related = False
+    limit = PAGES_PER_CANDIDATE
 
     def add(url: str, document: dict, title: str = "") -> None:
         text = excerpt(document, patterns, country, sector_terms)
@@ -880,7 +885,7 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
     def open_items(items: list[dict]) -> None:
         nonlocal tried_related
         for item in items:
-            if len(opened) >= PAGES_PER_CANDIDATE:
+            if len(opened) >= limit:
                 return
             url = item["url"]
             if url in seen:
@@ -898,7 +903,7 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
             if own and not tried_related and document["kind"] == "webpage":
                 tried_related = True  # its page about the country, and the contact page
                 for link in find_related_pages(url, country, spec.contact_page) or []:
-                    if link not in seen and len(opened) <= PAGES_PER_CANDIDATE:
+                    if link not in seen and len(opened) <= limit:
                         seen.add(link)
                         _stop_point(reporter)
                         page = _open(workspace, link, reporter, spec.category)
@@ -913,7 +918,13 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
         leads.insert(0, {"url": candidate.website, "title": "", "snippet": "", "lead": True})
     open_items(leads)
     chosen = list(leads)
-    if not shows_country() and api_key:
+    searched = False
+
+    def search() -> bool:
+        """The name-and-country searches (within the budget); True if they opened new pages."""
+        nonlocal searched
+        searched = True
+        before = len(opened)
         for query in _queries(spec, candidate, country, sector):
             _stop_point(reporter)
             if budget is not None and not budget.take(query):
@@ -927,10 +938,14 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
                     reporter.failure(f"search for {candidate.name}", f"{type(error).__name__}: {error}")
                 continue
             found = [i for i in choose_pages(candidate, results, country, sector_terms) if not i.get("from_mentions")]
-            chosen += found
+            chosen.extend(found)
             open_items(found)
             if found:  # the looser second search only when the exact name found nothing
                 break
+        return len(opened) > before
+
+    if not shows_country() and api_key:
+        search()
 
     # Nothing could be opened: the search snippets are all there is (never "verified").
     snippets_only = not opened
@@ -953,6 +968,25 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
         return {"candidate": candidate.name, "status": "error", spec.items_key: [],
                 "error": f"{type(error).__name__}: {error}", "pages": [o["url"] for o in opened]}
     data = answer.model_dump()
+    # Rejected only because the free pages (its own site, pages that list it) don't show its work
+    # in the country: search "name country" once and decide again over all the pages.
+    rechecked = False
+    recheck = data["decision"] == "not_confirmed" and bool(data.get("country_not_shown")) and not searched \
+        and not snippets_only and bool(api_key)
+    if recheck:
+        limit = max(limit, len(opened) + RECHECK_PAGES)
+    if recheck and search():
+        _stop_point(reporter)
+        rechecked = True
+        if reporter:
+            reporter.add("web_rechecked")
+        try:
+            answer = read_document._call_with_retry(
+                lambda: ask_assessment(spec, model, candidate, opened, country, sector), reporter)
+            data = answer.model_dump()
+        except Exception as error:
+            if reporter:
+                reporter.failure(f"rechecking {candidate.name}", f"{type(error).__name__}: {error}")
     data[spec.name_field] = data.get(spec.name_field) or candidate.name
 
     # 4. Checks without the model: quotes, then contacts / IDs / websites, then status.
@@ -998,6 +1032,8 @@ def research_candidate(spec: WebSpec, candidate: Candidate, workspace: Workspace
         "reason": data.get("reason", ""),
         "pages": [o["url"] for o in opened],
         "dropped": dropped,
+        "searched": searched,
+        "rechecked": rechecked,
         spec.items_key: [] if status == REJECTED else [entry],
         "unmatched_evidence_count": entry["unmatched_evidence_count"],
     }
