@@ -8,6 +8,19 @@ import { formatNumber, timeOf } from "./ui";
 
 const DONE = new Set(["completed", "skipped"]);
 
+// Run details shown under "Run details": [counter, label]. Only those the job recorded are listed.
+const FACTS: [string, string][] = [
+  ["sources_discovered", "Sources found"],
+  ["web_verified", "Verified"],
+  ["web_requires_verification", "Need verification"],
+  ["web_rejected", "Not confirmed"],
+  ["registry_projects", "Registry projects"],
+  ["pages_opened", "Pages opened"],
+  ["documents_processed", "Documents read"],
+  ["documents_cached", "Reused from cache"],
+  ["documents_blocked", "Blocked by site"],
+];
+
 function title(job: Job): { text: string; tone: string } {
   if (job.status === "running" || job.status === "pending") {
     const step = job.steps.find((s) => s.status === "running");
@@ -23,6 +36,8 @@ export default function JobProgress({ job }: { job: Job }) {
   const [showSteps, setShowSteps] = useState(active);
   const [showLog, setShowLog] = useState(false);
   const [showFailures, setShowFailures] = useState(false);
+  const [showFacts, setShowFacts] = useState(false);
+  const facts = FACTS.filter(([key]) => job.counters[key]);
   const done = job.steps.filter((s) => DONE.has(s.status)).length;
   const total = job.steps.length || 1;
   const head = title(job);
@@ -76,6 +91,9 @@ export default function JobProgress({ job }: { job: Job }) {
             {job.failures.length} failed {showFailures ? "▴" : "▾"}
           </button>
         )}
+        {facts.length > 0 && (
+          <button className="link small" onClick={() => setShowFacts(!showFacts)}>{showFacts ? "Hide" : "Show"} run details</button>
+        )}
         {job.log.length > 0 && (
           <button className="link small" onClick={() => setShowLog(!showLog)}>{showLog ? "Hide" : "Show"} activity log</button>
         )}
@@ -89,6 +107,16 @@ export default function JobProgress({ job }: { job: Job }) {
               <li key={i}><span className="mono small">{f.item}</span><br /><span className="muted small">{f.error.split("\n")[0]}</span></li>
             ))}
           </motion.ul>
+        )}
+        {showFacts && (
+          <motion.dl className="run-facts" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                     exit={{ height: 0, opacity: 0 }}>
+            {facts.map(([key, label]) => (
+              <div key={key} className={key === "web_requires_verification" ? "red" : ""}>
+                <dt>{label}</dt><dd>{formatNumber(job.counters[key])}</dd>
+              </div>
+            ))}
+          </motion.dl>
         )}
         {showLog && (
           <motion.pre className="log" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { api, Session } from "../api";
 import { useSessions } from "../App";
-import { Dots, Leaf, Pencil, Plus, Trash } from "./icons";
+import { Dots, Pencil, Plus, Trash } from "./icons";
 import { StatusPill, sessionName, sessionStatus, shortDate } from "./ui";
 
 export default function Sidebar({ sessions }: { sessions: Session[] }) {
@@ -11,10 +11,10 @@ export default function Sidebar({ sessions }: { sessions: Session[] }) {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-mark"><Leaf size={18} /></div>
-        <div>
-          <strong>AIM for Scale</strong>
-          <span>Country research</span>
+        <img className="brand-logo" src="/aim-logo.svg" alt="AIM for Scale" />
+        <div className="brand-text">
+          <strong>Country</strong>
+          <span>research agent</span>
         </div>
       </div>
       <motion.button className="primary wide new-button" whileTap={{ scale: 0.98 }} onClick={() => navigate("/new")}>

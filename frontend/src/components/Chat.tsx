@@ -2,7 +2,10 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { api, CATEGORY_LABELS, Job, Message, MessageData, Session, TaskResult } from "../api";
-import { Chevron, External, Leaf, Send } from "./icons";
+import { Chevron, External, Send } from "./icons";
+
+// The agent's icon; replace frontend/public/agent-icon.png to change it.
+const AgentIcon = () => <img className="agent-icon" src="/agent-icon.png" alt="" />;
 import JobProgress from "./JobProgress";
 import { hostOf, timeOf } from "./ui";
 
@@ -202,7 +205,7 @@ export default function Chat({ session, job, messages, busy, onSent, onTablesCha
     }
     return (
       <motion.div key={m.id} className="msg-assistant" {...appear}>
-        <div className="msg-icon"><Leaf size={14} /></div>
+        <div className="msg-icon"><AgentIcon /></div>
         <div>
           <div className="msg-body">{m.content}</div>
           {m.data && extra(m, m.data)}
@@ -215,7 +218,7 @@ export default function Chat({ session, job, messages, busy, onSent, onTablesCha
   return (
     <aside className="agent">
       <div className="agent-head">
-        <div className="agent-mark"><Leaf size={17} /></div>
+        <div className="agent-mark"><AgentIcon /></div>
         <div>
           <strong>Ask Agent</strong>
           <div className="muted small">Ask about the sheets, check a name or find more</div>
@@ -240,7 +243,7 @@ export default function Chat({ session, job, messages, busy, onSent, onTablesCha
             )}
             {sending && (
               <motion.div key="typing" className="msg-assistant" {...appear} exit={{ opacity: 0 }}>
-                <div className="msg-icon"><Leaf size={14} /></div>
+                <div className="msg-icon"><AgentIcon /></div>
                 <div className="typing">
                   {[0, 1, 2].map((i) => (
                     <motion.span key={i} animate={{ y: [0, -4, 0], opacity: [0.4, 1, 0.4] }}

@@ -7,25 +7,13 @@ import Chat from "../components/Chat";
 import Documents from "../components/Documents";
 import ResultsTable from "../components/ResultsTable";
 import { Stop } from "../components/icons";
-import { CountUp, Resizer, StatusPill, formatNumber, rise, sessionName, sessionStatus, useStoredWidth } from "../components/ui";
+import { CountUp, Resizer, StatusPill, sessionName, sessionStatus, useStoredWidth } from "../components/ui";
 
 const ALL: Category[] = ["Organizations", "Projects", "Digital"];
 type Tab = Category | "Sources";
 const POLL_MS = 2000;
 const RESEARCH_JOBS = new Set(["Research", "Follow-up research"]);
 
-// Run facts under the stat cards: [counter, label]. Only those the run recorded are shown.
-const FACTS: [string, string][] = [
-  ["sources_discovered", "Sources found"],
-  ["web_verified", "Verified"],
-  ["web_requires_verification", "Need verification"],
-  ["web_rejected", "Not confirmed"],
-  ["registry_projects", "Registry projects"],
-  ["pages_opened", "Pages opened"],
-  ["documents_processed", "Documents read"],
-  ["documents_cached", "Reused from cache"],
-  ["documents_blocked", "Blocked by site"],
-];
 
 const isActive = (job: Job | null) => !!job && (job.status === "running" || job.status === "pending");
 
@@ -110,7 +98,6 @@ export default function Workspace() {
   // Each link that couldn't be opened, counted once (runs before this count existed: attempts).
   const failedToOpen = c.links_unopened ?? (c.pages_failed ?? 0) + (c.documents_failed ?? 0);
   const status = running ? "running" : sessionStatus(session);
-  const facts = FACTS.filter(([key]) => c[key]);
   const stats = [
     { key: "Organizations" as Tab, label: "Organizations", value: counts.Organizations ?? 0, tone: "green" },
     { key: "Projects" as Tab, label: "Projects", value: counts.Projects ?? 0, tone: "blue" },
@@ -160,16 +147,6 @@ export default function Workspace() {
             </motion.button>
           ))}
         </div>
-
-        {facts.length > 0 && (
-          <motion.div className="facts" {...rise}>
-            {facts.map(([key, label]) => (
-              <span key={key} className={"fact" + (key === "web_requires_verification" ? " red" : "")}>
-                {label}<b>{formatNumber(c[key])}</b>
-              </span>
-            ))}
-          </motion.div>
-        )}
 
         <div className="sheet">
           <div className="tabs">
