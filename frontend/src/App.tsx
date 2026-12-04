@@ -1,21 +1,49 @@
 import { createContext, CSSProperties, useCallback, useContext, useEffect, useState } from "react";
 import { Route, Routes } from "react-router-dom";
-import { api, Session } from "./api";
+import { api, AuthStatus, Session } from "./api";
 import Sidebar from "./components/Sidebar";
 import { Resizer, useStoredWidth } from "./components/ui";
 import About from "./pages/About";
+import Login from "./pages/Login";
 import NewResearch from "./pages/NewResearch";
 import Workspace from "./pages/Workspace";
 
 interface SessionsContext {
   sessions: Session[];
   refreshSessions: () => void;
+  signOut?: () => void; // set when the server asks for a password
 }
 
 const Context = createContext<SessionsContext>({ sessions: [], refreshSessions: () => {} });
 export const useSessions = () => useContext(Context);
 
-export default function App() {
+// Shows the login until the server says this browser may use the app.
+export default function Gate() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const check = useCallback(() => {
+    api.authStatus().then((a) => { setAuth(a); setError(null); }).catch((e) => setError(String(e.message || e)));
+  }, []);
+  useEffect(() => {
+    check();
+    const expired = () => setAuth((a) => a && { ...a, authenticated: false });
+    window.addEventListener("auth-required", expired);
+    return () => window.removeEventListener("auth-required", expired);
+  }, [check]);
+
+  if (error) return <div className="page"><div className="banner error">Can't reach the backend: {error}</div></div>;
+  if (!auth) return null;
+  if (!auth.authenticated) {
+    if (!auth.required) {
+      return <div className="page"><div className="banner error">This server only accepts its own computer until a login password is set.</div></div>;
+    }
+    return <Login onSignedIn={check} />;
+  }
+  const signOut = auth.required ? () => api.logout().finally(check) : undefined;
+  return <App signOut={signOut} />;
+}
+
+function App({ signOut }: { signOut?: () => void }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useStoredWidth("sidebar-width", 248, 200, 420);
@@ -32,7 +60,7 @@ export default function App() {
   }, [refreshSessions]);
 
   return (
-    <Context.Provider value={{ sessions, refreshSessions }}>
+    <Context.Provider value={{ sessions, refreshSessions, signOut }}>
       <div className="app" style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}>
         <div className="sidebar-wrap">
           <Sidebar sessions={sessions} />

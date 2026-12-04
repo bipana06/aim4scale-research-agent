@@ -23,6 +23,7 @@ def client(app_db, monkeypatch):
         calls.append(params)
         return fake_pipeline(lambda r: r.log("reading"))(params, workspace, reporter)
     monkeypatch.setattr(pipeline, "run_research", run)
+    monkeypatch.setenv("APP_PASSWORD_HASH", "")  # login off (local use); test_auth.py covers it
     from app.main import app
     with TestClient(app) as c:
         c.pipeline_calls = calls

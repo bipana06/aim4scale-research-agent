@@ -162,7 +162,7 @@ export default function Workspace() {
             <motion.div key={tab} className="sheet-body" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
               {tab === "Sources"
-                ? <Documents sessionId={session.id} version={version} />
+                ? <Documents sessionId={session.id} version={version} done={!running} />
                 : <ResultsTable sessionId={session.id} category={tab} version={version}
                                 researched={session.categories.includes(tab)}
                                 onChange={() => api.session(id).then((d) => setCounts(d.counts))} />}

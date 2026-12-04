@@ -132,6 +132,7 @@ export interface DocumentInfo {
   file?: string | null;
   size_bytes?: number | null;
   expires_at?: string | null;
+  kept?: boolean;
 }
 
 export interface NewResearch {
@@ -152,6 +153,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  if (response.status === 401 && !path.startsWith("/auth/")) {
+    window.dispatchEvent(new Event("auth-required")); // signed out or the session expired: show the login
+  }
   if (!response.ok) {
     let detail = response.statusText;
     try {
@@ -166,7 +170,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return response.json() as Promise<T>;
 }
 
+export interface AuthStatus { required: boolean; authenticated: boolean }
+
 export const api = {
+  authStatus: () => request<AuthStatus>("GET", "/auth/status"),
+  login: (password: string) => request<AuthStatus>("POST", "/auth/login", { password }),
+  logout: () => request<AuthStatus>("POST", "/auth/logout"),
   options: () => request<Options>("GET", "/options"),
   sessions: () => request<Session[]>("GET", "/sessions"),
   session: (id: string) =>
@@ -196,6 +205,8 @@ export const api = {
   restoreRow: (recordId: string) => request<Row>("POST", `/records/${recordId}/restore`),
   documents: (id: string) => request<DocumentInfo[]>("GET", `/sessions/${id}/documents`),
   /** The Excel download; sheets limits it to those categories (all when omitted or all chosen). */
+  pdfsZipUrl: (id: string) => `/api/sessions/${id}/pdfs.zip`,
+  pdfUrl: (id: string, file: string) => `/api/sessions/${id}/pdfs/${encodeURIComponent(file.split("/").pop() ?? file)}`,
   exportUrl: (id: string, sheets?: Category[]) => {
     const query = sheets && sheets.length < 3 ? "?" + sheets.map((s) => `sheets=${s}`).join("&") : "";
     return `/api/sessions/${id}/export${query}`;

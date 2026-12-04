@@ -8,6 +8,7 @@ import { StatusPill, sessionName, sessionStatus, shortDate } from "./ui";
 
 export default function Sidebar({ sessions }: { sessions: Session[] }) {
   const navigate = useNavigate();
+  const { signOut } = useSessions();
   return (
     <aside className="sidebar">
       <div className="brand">
@@ -32,9 +33,12 @@ export default function Sidebar({ sessions }: { sessions: Session[] }) {
           ))}
         </AnimatePresence>
       </nav>
-      <NavLink to="/about" className={({ isActive }) => "about-link" + (isActive ? " active" : "")}>
-        <Info size={15} /> About this agent
-      </NavLink>
+      <div className="sidebar-foot">
+        <NavLink to="/about" className={({ isActive }) => "about-link" + (isActive ? " active" : "")}>
+          <Info size={15} /> About this agent
+        </NavLink>
+        {signOut && <button className="signout" onClick={signOut}>Sign out</button>}
+      </div>
     </aside>
   );
 }

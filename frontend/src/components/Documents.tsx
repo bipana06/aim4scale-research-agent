@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, DocumentInfo } from "../api";
+import { Download } from "./icons";
 import { hostOf, shortDate } from "./ui";
 
-export default function Documents({ sessionId, version }: { sessionId: string; version: number }) {
+// done: the research has finished, so its kept PDFs (if "Keep copies of the PDFs" was on) can be downloaded.
+export default function Documents({ sessionId, version, done }: { sessionId: string; version: number; done: boolean }) {
   const [docs, setDocs] = useState<DocumentInfo[] | null>(null);
   const [filter, setFilter] = useState<"all" | "read" | "failed" | "blocked" | "not read">("all");
   const [error, setError] = useState<string | null>(null);
@@ -15,6 +17,7 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
   if (!docs) return <div className="loading-line" />;
   const shown = filter === "all" ? docs : docs.filter((d) => d.status === filter);
   const count = (s: string) => docs.filter((d) => d.status === s).length;
+  const kept = docs.filter((d) => d.kept && d.file);
 
   return (
     <div className="documents">
@@ -24,6 +27,12 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
             {f[0].toUpperCase() + f.slice(1)} <span className="count">{f === "all" ? docs.length : count(f)}</span>
           </button>
         ))}
+        <span className="spacer" />
+        {done && kept.length > 0 && (
+          <a className="button primary" href={api.pdfsZipUrl(sessionId)} download>
+            <Download size={14} /> Download PDFs (.zip) <span className="count light">{kept.length}</span>
+          </a>
+        )}
       </div>
       <div className="table-wrap">
         <table className="grid">
@@ -49,7 +58,12 @@ export default function Documents({ sessionId, version }: { sessionId: string; v
                 </td>
                 <td className="small">{d.categories.join(", ")}</td>
                 <td className="small">
-                  {d.file ? <><span className="mono">{d.file.split("/").pop()}</span><div className="muted">expires {shortDate(d.expires_at)}</div></> : ""}
+                  {d.file ? <>
+                    {d.kept && done
+                      ? <a href={api.pdfUrl(sessionId, d.file)} download className="file-link"><Download size={12} /> Download PDF</a>
+                      : <span className="mono">{d.file.split("/").pop()}</span>}
+                    <div className="muted">kept until {shortDate(d.expires_at)}</div>
+                  </> : ""}
                 </td>
               </tr>
             ))}

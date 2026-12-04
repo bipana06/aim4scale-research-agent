@@ -12,11 +12,12 @@ from contextlib import asynccontextmanager
 
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import auth
 from app.db import init_db
 from app.routes import router
 from app.services import documents, jobs
@@ -35,6 +36,9 @@ async def lifespan(api: FastAPI):
     cleaned = documents.cleanup_documents()  # downloaded files past retention; results are kept
     if cleaned["removed"]:
         log.info("Removed %d expired downloaded file(s)", len(cleaned["removed"]))
+    if not auth.password_hash():
+        log.warning("APP_PASSWORD_HASH is not set: the app is open to this computer only. "
+                    "Set it before making the app reachable from elsewhere (python -m app.auth).")
     api.state.jobs = jobs.JobManager()
     yield
     api.state.jobs.shutdown()
@@ -51,6 +55,17 @@ api = FastAPI(
 api.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                    allow_methods=["*"], allow_headers=["*"])
 api.include_router(router)
+
+
+@api.middleware("http")
+async def require_login(request: Request, call_next):
+    """Every API route and the API docs need a signed-in browser (see app/auth.py)."""
+    if auth.needs_login(request.url.path) and not auth.status(request)["authenticated"]:
+        if not auth.password_hash():
+            return JSONResponse({"detail": "Login is not set up on this server, so it only accepts requests "
+                                           "from its own computer."}, status_code=403)
+        return JSONResponse({"detail": "Please log in."}, status_code=401)
+    return await call_next(request)
 
 # The built web app (cd frontend && npm run build), served at / so one command runs everything.
 # During frontend development use the Vite dev server on :5173 instead.

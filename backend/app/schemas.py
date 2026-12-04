@@ -105,6 +105,10 @@ class EvidenceAdd(BaseModel):
     items: list[EvidenceIn] = Field(min_length=1)
 
 
+class LoginRequest(BaseModel):
+    password: str = Field(max_length=200)
+
+
 class CleanupRequest(BaseModel):
 
     # Swagger pre-fills request bodies from this; keep it valid.
@@ -225,6 +229,7 @@ class DocumentOut(BaseModel):
     size_bytes: Optional[int] = None
     downloaded_at: Optional[str] = None
     expires_at: Optional[str] = None
+    kept: bool = Field(False, description="A PDF copy this research kept; downloadable from /pdfs/{file name}")
 
 
 class CleanupOut(BaseModel):

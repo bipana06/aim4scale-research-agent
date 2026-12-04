@@ -1,14 +1,19 @@
 """HTTP endpoints. Each one validates input, calls a service function and shapes the reply;
 the research, storage and export logic lives in app/services."""
 
+import asyncio
+import os
+import tempfile
+import zipfile
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 import source_discovery
-from app import schemas
+from app import auth, schemas
 from app.services import assistant, documents, jobs, records, research, sessions
 from app.services.export import export_session
 from common.paths import CATEGORIES, canonical_category
@@ -252,6 +257,39 @@ def row_history(record_id: str) -> list[dict]:
         return records.edit_history(record_id)
 
 
+# ─── Login ──────────────────────────────────────────────────────────────────────────────
+
+
+@router.get("/auth/status", tags=["auth"], summary="Whether a password is set and this browser is signed in")
+def auth_status(request: Request) -> dict:
+    return auth.status(request)
+
+
+@router.post("/auth/login", tags=["auth"], summary="Sign in with the shared password; sets a session cookie")
+async def login(body: schemas.LoginRequest, request: Request, response: Response) -> dict:
+    stored = auth.password_hash()
+    if not stored:
+        return auth.status(request)
+    key = auth.client_key(request)
+    wait = auth.locked_for(key)
+    if wait:
+        raise HTTPException(429, f"Too many attempts. Try again in {max(1, wait // 60)} minute(s).")
+    if not auth.check_password(body.password, stored):
+        auth.record_failure(key)
+        await asyncio.sleep(0.5)  # slows guessing
+        raise HTTPException(401, "That password isn't right.")
+    auth.clear_failures(key)
+    response.set_cookie(auth.COOKIE, auth.make_token(), max_age=auth.SESSION_DAYS * 86400, httponly=True,
+                        samesite="lax", secure=auth.is_https(request), path="/")
+    return {"required": True, "authenticated": True}
+
+
+@router.post("/auth/logout", tags=["auth"], summary="Sign this browser out")
+def logout(request: Request, response: Response) -> dict:
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"required": bool(auth.password_hash()), "authenticated": False}
+
+
 # ─── Export and documents ────────────────────────────────────────────────────────────────
 
 
@@ -272,6 +310,33 @@ def export(session_id: str, sheets: Optional[list[str]] = Query(
             summary="Sources found, read or failed, and downloaded files with their expiry")
 def list_documents(session_id: str) -> list[dict]:
     return documents.list_documents(_session(session_id))
+
+
+@router.get("/sessions/{session_id}/pdfs.zip", tags=["documents"], response_class=FileResponse,
+            summary="Download the PDF copies this research kept, as one zip file")
+def download_pdfs_zip(session_id: str) -> FileResponse:
+    session = _session(session_id)
+    files = documents.kept_pdfs(session)
+    if not files:
+        raise HTTPException(404, "This research has no kept PDFs (they are deleted after "
+                                 f"{documents.retention_days()} days).")
+    handle = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    with zipfile.ZipFile(handle, "w", zipfile.ZIP_STORED) as archive:  # PDFs are already compressed
+        for _url, path in files:
+            archive.write(path, arcname=path.name)
+    handle.close()
+    name = f"{session['country']}_{session['sector']}_pdfs_{date.today().isoformat()}.zip".replace(" ", "_")
+    return FileResponse(handle.name, media_type="application/zip", filename=name,
+                        background=BackgroundTask(os.unlink, handle.name))
+
+
+@router.get("/sessions/{session_id}/pdfs/{name}", tags=["documents"], response_class=FileResponse,
+            summary="Download one PDF copy this research kept")
+def download_pdf(session_id: str, name: str) -> FileResponse:
+    for _url, path in documents.kept_pdfs(_session(session_id)):
+        if path.name == name:
+            return FileResponse(path, media_type="application/pdf", filename=name)
+    raise HTTPException(404, "No such kept PDF (it may have been deleted after the retention period).")
 
 
 @router.post("/maintenance/cleanup", response_model=schemas.CleanupOut, tags=["documents"],

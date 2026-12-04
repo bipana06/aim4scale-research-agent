@@ -80,7 +80,26 @@ def list_documents(session: dict) -> list[dict]:
             doc = docs.setdefault(url, {"url": url, "title": "", "categories": [], "to_read": True,
                                         "status": "read", "error": None, "kind": "pdf (cited)"})
             doc.update(_file_info(resolve_local_path(session["country"], local_path)))
+    for _url, path in kept_pdfs(session):
+        docs[_url]["kept"] = True
     return list(docs.values())
+
+
+def kept_pdfs(session: dict) -> list[tuple[str, Path]]:
+    """The PDF copies this session kept (its rows cite them) that are still on disk: [(url, file)].
+
+    Only files inside the country's downloads folder are returned, so nothing else can be served.
+    """
+    record = downloads_record(workspace(session))
+    if not record.exists():
+        return []
+    folder = (paths.country_dir(session["country"]) / "downloads").resolve()
+    kept = []
+    for url, local_path in json.loads(record.read_text(encoding="utf-8")).items():
+        path = resolve_local_path(session["country"], local_path)
+        if path and path.resolve().parent == folder and path.suffix.lower() == ".pdf":
+            kept.append((url, path.resolve()))
+    return kept
 
 
 def cleanup_documents(days: Optional[int] = None, dry_run: bool = False) -> dict:

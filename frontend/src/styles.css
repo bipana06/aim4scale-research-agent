@@ -90,7 +90,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .brand span { display: block; color: var(--muted); font-size: 12px; }
 .new-button { padding: 10px 12px; border-radius: 10px; font-weight: 550; }
 .history { flex: 1; }
-.about-link { display: flex; align-items: center; gap: 8px; padding: 14px 20px 16px; margin: auto -12px -18px; border-top: 1px solid var(--line-strong); color: var(--muted); font-size: 13px; text-decoration: none; }
+.sidebar-foot { display: flex; align-items: center; margin: auto -12px -18px; border-top: 1px solid var(--line-strong); }
+.about-link { flex: 1; display: flex; align-items: center; gap: 8px; padding: 14px 20px 16px; color: var(--muted); font-size: 13px; text-decoration: none; }
+.signout { border: none; background: none; color: var(--faint); font-size: 12.5px; padding: 6px 10px; margin-right: 10px; border-radius: 6px; }
+.signout:hover { color: var(--ink); background: #f2f4f1; }
 .about-link:hover, .about-link.active { color: var(--accent); background: var(--accent-tint); }
 .inline-link { color: var(--accent); font-weight: 550; white-space: nowrap; }
 .about section { margin-bottom: 30px; }
@@ -380,3 +383,37 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
   .workspace { grid-template-columns: 1fr; height: auto; }
   .agent { border-left: none; border-top: 1px solid var(--line); }
 }
+
+/* ─── Contour lines (login, About, New research) ─────────────────────────────── */
+.contours { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.contours path { fill: none; stroke: currentColor; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.contours path.index { stroke-width: 1.6; }
+.contour-hill { transform-box: fill-box; transform-origin: center; animation: drift 46s ease-in-out infinite alternate; }
+.contour-hill.hill-1 { animation-duration: 58s; animation-delay: -12s; }
+.contour-hill.hill-2 { animation-duration: 70s; animation-delay: -30s; }
+@keyframes drift {
+  from { transform: translate(0, 0) rotate(0deg) scale(1); }
+  to { transform: translate(-26px, 18px) rotate(5deg) scale(1.04); }
+}
+@media (prefers-reduced-motion: reduce) { .contour-hill { animation: none; } }
+
+/* ─── Login ─────────────────────────────────────────────────────────────────── */
+.login { position: relative; min-height: 100vh; display: grid; place-items: center; overflow: hidden; padding: 24px;
+  background: radial-gradient(ellipse at 50% 40%, #00705c 0%, #005949 45%, #003a30 100%); }
+.login .contours { color: rgba(179, 210, 53, .22); }
+.login .contours path.index { stroke: rgba(255, 255, 255, .16); }
+.login-card { position: relative; width: min(380px, 100%); background: #fff; border-radius: 16px; padding: 30px 28px 22px;
+  box-shadow: 0 24px 60px rgba(0, 30, 24, .35), 0 2px 6px rgba(0, 30, 24, .2); display: flex; flex-direction: column; gap: 14px; }
+.login-logo { height: 44px; width: auto; align-self: flex-start; }
+.login-card h1 { font-size: 21px; margin-top: 4px; }
+.login-card p { margin: -8px 0 4px; color: var(--muted); }
+.login-card input { width: 100%; }
+.login-error { color: var(--bad); background: var(--bad-soft); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.login-button { justify-content: center; padding: 11px; border: none; border-radius: 10px; font-weight: 650; font-size: 14.5px;
+  background: #B3D235; color: #00332b; }
+.login-button:hover:not(:disabled) { background: #a3c225; }
+.login-button:disabled { opacity: .55; }
+.login-foot { font-size: 12px; color: var(--faint); text-align: center; border-top: 1px solid var(--line); padding-top: 14px; margin-top: 4px; }
+.file-link { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); font-weight: 550; text-decoration: none; }
+.file-link:hover { text-decoration: underline; }
+.count.light { background: rgba(255, 255, 255, .2); color: inherit; }
