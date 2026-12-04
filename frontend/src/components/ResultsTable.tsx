@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { FormEvent, Fragment, useEffect, useMemo, useState } from "react";
+import { FormEvent, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { api, Category, CATEGORY_LABELS, Evidence, Row, Table } from "../api";
 import { Chevron, Download, Plus, Search, Trash, X } from "./icons";
 import { cellText, hostOf } from "./ui";
@@ -9,13 +9,61 @@ interface Props {
   category: Category;
   version: number;
   researched: boolean;
-  exportUrl: string;
   onChange: () => void;
+}
+
+const SHEETS: Category[] = ["Organizations", "Projects", "Digital"];
+
+// "Export to Excel" with a choice of sheets (all by default).
+function ExportMenu({ sessionId }: { sessionId: string }) {
+  const [open, setOpen] = useState(false);
+  const [chosen, setChosen] = useState<Category[]>(SHEETS);
+  const [alignLeft, setAlignLeft] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  // Open toward whichever side has room inside the sheet (the button wraps on narrow screens).
+  function openMenu() {
+    const button = box.current?.getBoundingClientRect();
+    const sheet = box.current?.closest(".sheet")?.getBoundingClientRect();
+    setAlignLeft(!!button && !!sheet && button.right - 220 < sheet.left);
+    setOpen(!open);
+  }
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+  const toggle = (sheet: Category) =>
+    setChosen((c) => c.includes(sheet) ? c.filter((s) => s !== sheet) : SHEETS.filter((s) => c.includes(s) || s === sheet));
+  return (
+    <div className="export-menu" ref={box}>
+      <button className="primary" onClick={openMenu} aria-expanded={open}>
+        <Download size={14} /> Export to Excel <Chevron size={13} />
+      </button>
+      <AnimatePresence>
+        {open && (
+          <motion.div className={"menu export-pop" + (alignLeft ? " left" : "")} initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.12 }}>
+            <div className="confirm-text">Sheets to include</div>
+            {SHEETS.map((sheet) => (
+              <label key={sheet} className="check small">
+                <input type="checkbox" checked={chosen.includes(sheet)} onChange={() => toggle(sheet)} /> {CATEGORY_LABELS[sheet]}
+              </label>
+            ))}
+            <a className={"button primary wide" + (chosen.length ? "" : " disabled")} onClick={() => setOpen(false)}
+               href={chosen.length ? api.exportUrl(sessionId, chosen) : undefined}>
+              <Download size={14} /> {chosen.length === SHEETS.length ? "Download all sheets" : "Download"}
+            </a>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
 }
 
 const NAME_COLUMN: Record<Category, string> = { Organizations: "Organization", Projects: "Project", Digital: "Name" };
 
-export default function ResultsTable({ sessionId, category, version, researched, exportUrl, onChange }: Props) {
+export default function ResultsTable({ sessionId, category, version, researched, onChange }: Props) {
   const [table, setTable] = useState<Table | null>(null);
   const [showDeleted, setShowDeleted] = useState(false);
   const [search, setSearch] = useState("");
@@ -86,7 +134,7 @@ export default function ResultsTable({ sessionId, category, version, researched,
         </label>
         <span className="spacer" />
         <button onClick={() => setAdding(!adding)}>{adding ? <><X size={14} /> Cancel</> : <><Plus size={14} /> Add row</>}</button>
-        <a className="button primary" href={exportUrl}><Download size={14} /> Export to Excel</a>
+        <ExportMenu sessionId={sessionId} />
       </div>
       {error && <div className="banner error small" style={{ margin: "0 16px 8px" }}>{error}</div>}
 

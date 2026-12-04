@@ -91,6 +91,11 @@ def test_research_flow_edit_and_export(client):
     names = [r[1] for r in wb["Organizations"].iter_rows(min_row=2, values_only=True)]
     assert row["values"]["Organization"] not in names and "Hand Org" in names
 
+    only = client.get(f"/api/sessions/{session['id']}/export?sheets=Projects&sheets=Digital")
+    sheets = load_workbook(io.BytesIO(only.content)).sheetnames
+    assert "Projects" in sheets and "Digital" in sheets and "Organizations" not in sheets
+    assert client.get(f"/api/sessions/{session['id']}/export?sheets=Nope").status_code == 400
+
     assert client.post(f"/api/records/{row['id']}/restore").json()["deleted"] is False
 
 

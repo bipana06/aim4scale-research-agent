@@ -4,7 +4,7 @@ the research, storage and export logic lives in app/services."""
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 import source_discovery
@@ -257,9 +257,13 @@ def row_history(record_id: str) -> list[dict]:
 
 @router.get("/sessions/{session_id}/export", tags=["export"], response_class=FileResponse,
             summary="Build the workbook from the current (edited) tables and download it")
-def export(session_id: str) -> FileResponse:
+def export(session_id: str, sheets: Optional[list[str]] = Query(
+        None, description="Sheets to include, e.g. ?sheets=Organizations&sheets=Projects (default: all)")) -> FileResponse:
     session = _session(session_id)
-    path, _counts = export_session(session)
+    try:
+        path, _counts = export_session(session, sheets)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     filename = f"{path.stem}_{date.today().isoformat()}.xlsx"
     return FileResponse(path, media_type=EXCEL, filename=filename)
 

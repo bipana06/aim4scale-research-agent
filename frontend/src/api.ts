@@ -195,5 +195,9 @@ export const api = {
   deleteRow: (recordId: string) => request<Row>("DELETE", `/records/${recordId}`),
   restoreRow: (recordId: string) => request<Row>("POST", `/records/${recordId}/restore`),
   documents: (id: string) => request<DocumentInfo[]>("GET", `/sessions/${id}/documents`),
-  exportUrl: (id: string) => `/api/sessions/${id}/export`,
+  /** The Excel download; sheets limits it to those categories (all when omitted or all chosen). */
+  exportUrl: (id: string, sheets?: Category[]) => {
+    const query = sheets && sheets.length < 3 ? "?" + sheets.map((s) => `sheets=${s}`).join("&") : "";
+    return `/api/sessions/${id}/export${query}`;
+  },
 };

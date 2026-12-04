@@ -164,7 +164,7 @@ export default function Workspace() {
               {tab === "Sources"
                 ? <Documents sessionId={session.id} version={version} />
                 : <ResultsTable sessionId={session.id} category={tab} version={version}
-                                researched={session.categories.includes(tab)} exportUrl={api.exportUrl(session.id)}
+                                researched={session.categories.includes(tab)}
                                 onChange={() => api.session(id).then((d) => setCounts(d.counts))} />}
             </motion.div>
           </AnimatePresence>

@@ -104,6 +104,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .menu { position: absolute; right: 6px; top: 34px; z-index: 20; background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 24px rgba(20, 30, 24, .12); padding: 4px; min-width: 150px; }
 .menu button { width: 100%; border: none; justify-content: flex-start; padding: 7px 10px; border-radius: 6px; font-size: 13px; }
 .menu button:hover:not(:disabled) { background: #f2f4f1; }
+.export-menu { position: relative; }
+.export-pop { right: 0; top: calc(100% + 6px); min-width: 210px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.export-pop.left { right: auto; left: 0; }
+.export-pop .check { padding: 3px 4px; }
+.export-pop .button { justify-content: center; margin-top: 4px; }
+.button.disabled { opacity: .5; pointer-events: none; }
 .menu .confirm-text { font-size: 12px; color: var(--muted); padding: 6px 10px 4px; }
 .empty-history { color: var(--muted); font-size: 13px; padding: 4px 8px; }
 
