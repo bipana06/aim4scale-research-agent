@@ -112,7 +112,7 @@ function HistoryItem({ session }: { session: Session }) {
         <span className="history-name">{sessionName(session)}</span>
         <span className="history-time">{shortDate(session.created_at)}</span>
         <span className="history-meta">
-          <StatusPill status={sessionStatus(session)} />
+          <StatusPill status={sessionStatus(session)} plain />
           <button className="ghost menu-button" aria-label="More" onClick={(e) => {
                     e.preventDefault();
                     setConfirming(false);
