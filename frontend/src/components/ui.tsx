@@ -31,11 +31,6 @@ export function StatusPill({ status, plain = false }: { status: string; plain?: 
   );
 }
 
-// Kept for the few places that still show a job step's state as a badge.
-export function StatusBadge({ status }: { status: string }) {
-  return <StatusPill status={status} />;
-}
-
 /** The day only, e.g. "Dec 3". */
 export function shortDate(iso?: string | null): string {
   if (!iso) return "";
