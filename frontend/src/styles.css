@@ -89,6 +89,23 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .brand strong { display: block; font-size: 14px; font-weight: 650; }
 .brand span { display: block; color: var(--muted); font-size: 12px; }
 .new-button { padding: 10px 12px; border-radius: 10px; font-weight: 550; }
+.history { flex: 1; }
+.about-link { display: flex; align-items: center; gap: 8px; padding: 14px 20px 16px; margin: auto -12px -18px; border-top: 1px solid var(--line-strong); color: var(--muted); font-size: 13px; text-decoration: none; }
+.about-link:hover, .about-link.active { color: var(--accent); background: var(--accent-tint); }
+.inline-link { color: var(--accent); font-weight: 550; white-space: nowrap; }
+.about section { margin-bottom: 30px; }
+.about h2 { font-size: 16px; font-weight: 650; margin: 0 0 12px; }
+.about p:not(.lede) { margin: 4px 0 0; color: var(--muted); line-height: 1.55; }
+.about-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.about-card { padding: 16px; }
+.about-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+.about-steps li { display: flex; gap: 12px; align-items: flex-start; }
+.about-num { flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 650; font-size: 13px; display: grid; place-items: center; }
+.about-labels { display: grid; gap: 14px; padding: 18px; }
+.about-labels .tag { font-size: 12px; padding: 2px 9px; }
+.about-note { font-size: 13.5px; margin-top: 12px !important; }
+.about-list { margin: 0; padding-left: 18px; display: grid; gap: 8px; line-height: 1.55; color: var(--muted); }
+.about-list strong { color: var(--ink); }
 .history-title { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); padding: 0 8px; }
 .history { overflow-y: auto; display: flex; flex-direction: column; gap: 3px; margin: 0 -4px; padding: 0 4px; }
 .history-item { position: relative; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 5px 8px; padding: 10px 8px 10px 12px; border-radius: 8px; color: inherit; text-decoration: none; }

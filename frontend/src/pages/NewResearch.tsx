@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { FormEvent, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { api, Category, CATEGORY_LABELS, Options } from "../api";
 import { useSessions } from "../App";
 import { Check, Chevron } from "../components/icons";
@@ -66,7 +66,8 @@ export default function NewResearch() {
         <h1>New research</h1>
         <p className="lede">
           Searches the web, reads the most relevant sources and extracts findings with a supporting quote, page and
-          link for each. Nothing is invented: what the sources don't say stays empty or is marked for verification.
+          link for each. Nothing is invented: what the sources don't say stays empty or is marked for verification.{" "}
+          <Link to="/about" className="inline-link">How it works</Link>
         </p>
         <form className="card form" onSubmit={submit}>
           <div className="row">

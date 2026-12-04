@@ -3,6 +3,7 @@ import { Route, Routes } from "react-router-dom";
 import { api, Session } from "./api";
 import Sidebar from "./components/Sidebar";
 import { Resizer, useStoredWidth } from "./components/ui";
+import About from "./pages/About";
 import NewResearch from "./pages/NewResearch";
 import Workspace from "./pages/Workspace";
 
@@ -43,6 +44,7 @@ export default function App() {
             <Route path="/" element={<NewResearch />} />
             <Route path="/new" element={<NewResearch />} />
             <Route path="/sessions/:id" element={<Workspace />} />
+            <Route path="/about" element={<About />} />
           </Routes>
         </main>
       </div>

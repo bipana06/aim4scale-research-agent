@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { api, Session } from "../api";
 import { useSessions } from "../App";
-import { Dots, Pencil, Plus, Trash } from "./icons";
+import { Dots, Info, Pencil, Plus, Trash } from "./icons";
 import { StatusPill, sessionName, sessionStatus, shortDate } from "./ui";
 
 export default function Sidebar({ sessions }: { sessions: Session[] }) {
@@ -32,6 +32,9 @@ export default function Sidebar({ sessions }: { sessions: Session[] }) {
           ))}
         </AnimatePresence>
       </nav>
+      <NavLink to="/about" className={({ isActive }) => "about-link" + (isActive ? " active" : "")}>
+        <Info size={15} /> About this agent
+      </NavLink>
     </aside>
   );
 }
