@@ -67,6 +67,24 @@ async def require_login(request: Request, call_next):
         return JSONResponse({"detail": "Please log in."}, status_code=401)
     return await call_next(request)
 
+
+# Basic browser protections: no framing by other sites (clickjacking), no MIME guessing, and
+# links to sources don't tell those sites which research page they came from.
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+
+
+@api.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Added after require_login, so it wraps it: refused requests get these headers too."""
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    return response
+
 # The built web app (cd frontend && npm run build), served at / so one command runs everything.
 # During frontend development use the Vite dev server on :5173 instead.
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "dist"

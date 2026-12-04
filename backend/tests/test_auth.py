@@ -100,3 +100,11 @@ def test_kept_pdfs_download_as_zip_or_one_by_one(client):
 
     client.post("/api/auth/logout")
     assert client.get(f"/api/sessions/{session['id']}/pdfs.zip").status_code == 401
+
+
+def test_responses_carry_basic_security_headers(client):
+    response = client.get("/api/auth/status")
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "same-origin"
+    assert client.get("/api/sessions").headers["x-frame-options"] == "DENY"  # refused requests too

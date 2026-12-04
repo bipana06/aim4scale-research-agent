@@ -7,6 +7,7 @@ except step changes and failures, which are written at once.
 """
 
 import json
+import logging
 import threading
 import time
 import traceback
@@ -21,6 +22,8 @@ from app.services import records, sessions
 from app.services.export import export_session
 from common.progress import Reporter, capture_prints, log_usage, use_reporter
 
+
+log = logging.getLogger("research-app")
 LOG_LINES = 300
 FLUSH_SECONDS = 1.0
 CANCEL_CHECK_SECONDS = 2.0
@@ -229,8 +232,8 @@ class JobManager:
             reporter.flush(force=True)
             sessions.add_message(session_id, "system", f"Research failed: {type(error).__name__}: {error}", job_id)
             sessions.update_session(session_id, status="failed")
-            _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}\n{traceback.format_exc(limit=5)}",
-                     finished_at=now())
+            log.error("Job %s failed\n%s", job_id, traceback.format_exc(limit=5))  # details for the server log only
+            _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}", finished_at=now())
 
     def start_task(self, session: dict, name: str, run: Callable[[Reporter], None]) -> dict:
         """A small job started from the chat (checking a few names, a short search): one step,
@@ -270,8 +273,8 @@ class JobManager:
             reporter.flush(force=True)
             sessions.add_message(session_id, "system", f"{name} failed: {type(error).__name__}: {error}", job_id)
             sessions.update_session(session_id, status="ready")
-            _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}\n{traceback.format_exc(limit=5)}",
-                     finished_at=now())
+            log.error("Job %s failed\n%s", job_id, traceback.format_exc(limit=5))  # details for the server log only
+            _set_job(job_id, status="failed", error=f"{type(error).__name__}: {error}", finished_at=now())
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
