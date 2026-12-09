@@ -2,6 +2,7 @@
 import { motion } from "framer-motion";
 import { Link } from "react-router-dom";
 import Contours from "../components/Contours";
+import Credit from "../components/Credit";
 import { rise } from "../components/ui";
 
 const SHEETS = [
@@ -103,6 +104,7 @@ export default function About() {
         </section>
 
         <Link to="/new" className="button primary">Start new research</Link>
+        <Credit className="on-about" />
       </motion.div>
     </div>
   );

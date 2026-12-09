@@ -437,7 +437,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .login .contours path.index { stroke: rgba(255, 255, 255, .16); }
 .login-card { position: relative; width: min(460px, 100%); background: #fff; border-radius: 18px; padding: 42px 40px 28px;
   box-shadow: 0 24px 60px rgba(0, 30, 24, .35), 0 2px 6px rgba(0, 30, 24, .2); display: flex; flex-direction: column; gap: 16px; }
-.login-logo { height: 56px; width: auto; align-self: flex-start; }
+.login-logo { height: 80px; width: auto; display: block; }
 .login-card h1 { font-size: 25px; margin-top: 8px; }
 .login-card input { padding: 11px 12px; font-size: 15px; }
 .login-card p { margin: -8px 0 0; color: var(--muted); }
@@ -455,7 +455,37 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .count.light { background: rgba(255, 255, 255, .2); color: inherit; }
 
 /* ─── Type: serif headings and figures, sans for everything you read and edit ─── */
-h1, h2, .about-card strong, .about-steps strong, .stat-value, .login-card h1 { font-family: var(--serif); letter-spacing: -.005em; }
+h1, h2, .about-card strong, .about-steps strong, .login-card h1 { font-family: var(--serif); letter-spacing: -.005em; }
 h1 { font-weight: 600; }
 .ws-header h1 { font-size: 28px; }
 .stat-value { font-weight: 600; }
+
+/* ─── Credit: "Built by NYUAD CTED Secretariat" with the CTED logo ──────────────────────── */
+.credit { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-decoration: none; color: inherit;
+          width: fit-content; border-radius: 8px; transition: opacity .15s; }
+.credit:hover { opacity: .75; }
+.credit:hover .credit-label { color: var(--accent); }
+.credit:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.credit-label { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); }
+.credit-logo { height: 42px; width: auto; display: block; }
+.credit.in-sidebar { margin: auto 0 14px; padding: 0 8px; align-self: center; align-items: center; text-align: center; gap: 8px; }
+.credit.in-sidebar .credit-logo { height: 60px; max-width: 100%; object-fit: contain; }
+.credit.in-sidebar + .sidebar-foot { margin-top: 0; }
+.credit.on-login { align-self: center; align-items: center; padding-top: 4px; }
+.credit.on-login .credit-logo { height: 46px; }
+.credit.on-about { width: auto; margin-top: 36px; padding-top: 20px; border-top: 1px solid var(--line); }
+.credit.on-about .credit-logo { height: 52px; }
+
+/* The AIM for Scale logo links to aimforscale.org (sidebar and login card) */
+.logo-link { display: inline-flex; flex: none; border-radius: 6px; transition: opacity .15s; }
+.logo-link:hover { opacity: .8; }
+.logo-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.logo-link.on-login { align-self: center; }
+.login-card h1 { text-align: center; }
+
+/* Stat cards and tab counts: one font (IBM Plex Sans) with even-width figures, formal labels */
+.stat-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; }
+.stat-value { font-family: inherit; font-size: 28px; font-weight: 600; letter-spacing: -.01em;
+              font-variant-numeric: tabular-nums lining-nums; margin-top: 10px; }
+.stat-note { font-size: 12px; font-weight: 400; opacity: .75; }
+.count { font-family: inherit; font-variant-numeric: tabular-nums; font-weight: 600; }

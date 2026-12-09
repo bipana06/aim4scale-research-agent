@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { FormEvent, useState } from "react";
 import { api } from "../api";
 import Contours from "../components/Contours";
+import Credit from "../components/Credit";
 
 export default function Login({ onSignedIn }: { onSignedIn: () => void }) {
   const [password, setPassword] = useState("");
@@ -30,7 +31,9 @@ export default function Login({ onSignedIn }: { onSignedIn: () => void }) {
       <Contours />
       <motion.form className="login-card" onSubmit={submit}
                    initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}>
-        <img src="/aim-logo.svg" alt="AIM for Scale" className="login-logo" />
+        <a className="logo-link on-login" href="https://aimforscale.org" target="_blank" rel="noopener noreferrer" title="Visit aimforscale.org (opens in a new tab)">
+          <img src="/aim-logo.svg" alt="AIM for Scale" className="login-logo" />
+        </a>
         <h1>Country research agent</h1>
         <div className="login-package">
           Enter the Password to Login, and Begin the Search!
@@ -45,6 +48,7 @@ export default function Login({ onSignedIn }: { onSignedIn: () => void }) {
           {busy ? "Signing in…" : "Sign in"}
         </motion.button>
         <div className="login-foot">Ask the team for access.</div>
+        <Credit className="on-login" />
       </motion.form>
     </div>
   );

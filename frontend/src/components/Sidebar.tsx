@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { api, Session } from "../api";
 import { useSessions } from "../App";
+import Credit from "./Credit";
 import { Dots, Info, Pencil, Plus, Trash } from "./icons";
 import { StatusPill, sessionName, sessionStatus, shortDate } from "./ui";
 
@@ -12,7 +13,9 @@ export default function Sidebar({ sessions }: { sessions: Session[] }) {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <img className="brand-logo" src="/aim-logo.svg" alt="AIM for Scale" />
+        <a className="logo-link" href="https://aimforscale.org" target="_blank" rel="noopener noreferrer" title="Visit aimforscale.org (opens in a new tab)">
+          <img className="brand-logo" src="/aim-logo.svg" alt="AIM for Scale" />
+        </a>
         <div className="brand-text">
           <strong>Country</strong>
           <span>research agent</span>
@@ -33,6 +36,7 @@ export default function Sidebar({ sessions }: { sessions: Session[] }) {
           ))}
         </AnimatePresence>
       </nav>
+      <Credit className="in-sidebar" />
       <div className="sidebar-foot">
         <NavLink to="/about" className={({ isActive }) => "about-link" + (isActive ? " active" : "")}>
           <Info size={15} /> About this agent
