@@ -1,7 +1,8 @@
 """Shared Gemini (Vertex AI) helper.
 
-Settings come from backend/.env via common.env.load_env(): GOOGLE_APPLICATION_CREDENTIALS
-(service-account key), GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION and GEMINI_MODEL.
+Settings come from backend/.env (or the host's environment) via common.env.load_env():
+GCP_SA_KEY_JSON (the service-account key's JSON), GOOGLE_CLOUD_PROJECT (defaults to the
+key's project), GOOGLE_CLOUD_LOCATION and GEMINI_MODEL.
 Optional: GEMINI_MAX_CONCURRENT_CALLS (default 6) caps how many Gemini requests this
 process has in flight at once, across every job, document and chunk; GEMINI_TIMEOUT_SECONDS
 (default 240) is the longest wait for one response.
@@ -23,7 +24,7 @@ from typing import Optional
 from google import genai
 from google.genai import types
 
-from common.env import gemini_location, gemini_model
+from common.env import gemini_location, gemini_model, service_account_info
 from common.progress import current_reporter
 
 # Thinking models return a "thought_signature" part next to the JSON; the SDK logs a
@@ -173,6 +174,22 @@ def request_timeout_seconds() -> int:
 _client_lock = threading.Lock()
 
 
+def _credentials():
+    """(credentials, project id) built from GCP_SA_KEY_JSON; no key file is read.
+
+    Raises RuntimeError when GCP_SA_KEY_JSON is not set, so a missing key fails clearly at
+    the first Gemini call instead of the SDK searching the machine for a credentials file.
+    """
+    info = service_account_info()
+    if info is None:
+        raise RuntimeError("GCP_SA_KEY_JSON is not set: put the service-account key's JSON "
+                           "in backend/.env or the host's environment")
+    from google.oauth2 import service_account
+    credentials = service_account.Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    return credentials, info.get("project_id")
+
+
 def get_client():
     """The shared, process-wide Gemini client (created once, thread-safe).
 
@@ -182,14 +199,15 @@ def get_client():
     global _client
     with _client_lock:
         if _client is None:
-            project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+            credentials, key_project = _credentials()
+            project = os.environ.get("GOOGLE_CLOUD_PROJECT") or key_project
             location = gemini_location()
             if not project:
                 raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set in backend/.env")
             # Without a timeout, a request the service never answers blocks its document (and
             # the job) forever. The read step retries a timed-out call once.
             _client = TrackedClient(genai.Client(
-                vertexai=True, project=project, location=location,
+                vertexai=True, project=project, location=location, credentials=credentials,
                 http_options=types.HttpOptions(timeout=request_timeout_seconds() * 1000)))
         return _client
 

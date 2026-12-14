@@ -1349,11 +1349,8 @@ def extraction_cli(spec: ExtractorSpec, description: str, single_output_name: st
         parser.error("--limit can only be used when processing the CSV.")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be greater than zero.")
-    if not os.environ.get("GOOGLE_CLOUD_PROJECT"):
-        parser.error("Set GOOGLE_CLOUD_PROJECT in backend/.env.")
-    credentials = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if credentials and not Path(credentials).is_file():
-        parser.error(f"GOOGLE_APPLICATION_CREDENTIALS does not exist: {credentials}")
+    if not os.environ.get("GCP_SA_KEY_JSON"):
+        parser.error("Set GCP_SA_KEY_JSON (the service-account key's JSON) in backend/.env.")
 
     workspace = Workspace.for_country(args.country)
     model = args.model or gemini_model()

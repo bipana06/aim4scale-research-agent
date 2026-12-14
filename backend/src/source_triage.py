@@ -275,8 +275,8 @@ def main() -> None:
         sys.exit(f"Couldn't read {show(input_csv)}: {error.strerror or error}")
     if not rows or "url" not in rows[0]:
         sys.exit(f"{show(input_csv)} has no rows with a url column.")
-    if not os.environ.get("GOOGLE_CLOUD_PROJECT"):
-        sys.exit("Set GOOGLE_CLOUD_PROJECT in backend/.env.")
+    if not os.environ.get("GCP_SA_KEY_JSON"):
+        sys.exit("Set GCP_SA_KEY_JSON (the service-account key's JSON) in backend/.env.")
 
     previous = {} if args.rescore else load_previous(output)
     sector = rows[0].get("sector") or "Livestock"

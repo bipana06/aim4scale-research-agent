@@ -2,17 +2,21 @@
 
 backend/.env holds:
     SERPAPI_API_KEY                  search (steps 0 and 1)
-    GOOGLE_APPLICATION_CREDENTIALS   service-account key; a relative path is read from the
-                                     project folder, e.g. credentials/<key>.json
+    GCP_SA_KEY_JSON                  service-account key: the key file's JSON itself (or that
+                                     JSON base64-encoded), not a path to it
     GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, GEMINI_MODEL
     GEMINI_TRIAGE_MODEL              optional cheaper model for triage (step 1.5)
 """
 
+import base64
+import binascii
+import json
 import os
+from typing import Optional
 
 from dotenv import load_dotenv
 
-from common.paths import BACKEND_DIR, PROJECT_DIR
+from common.paths import BACKEND_DIR
 
 ENV_FILE = BACKEND_DIR / ".env"
 DEFAULT_MODEL = "gemini-3.1-pro-preview"
@@ -22,9 +26,30 @@ DEFAULT_LOCATION = "global"
 def load_env() -> None:
     """Load backend/.env, whichever folder the script is run from."""
     load_dotenv(ENV_FILE)
-    key_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if key_file and not os.path.isabs(key_file):
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(PROJECT_DIR / key_file)
+
+
+def service_account_info() -> Optional[dict]:
+    """The service-account key from GCP_SA_KEY_JSON, parsed; None when it is not set.
+
+    The value is the key file's JSON, either as is or base64-encoded (handy on hosts whose
+    secret fields mangle quotes or newlines). Raises RuntimeError, without echoing the
+    value, when it is set but is not a service-account key.
+    """
+    raw = (os.environ.get("GCP_SA_KEY_JSON") or "").strip()
+    if not raw:
+        return None
+    if not raw.startswith("{"):
+        try:
+            raw = base64.b64decode(raw, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            raise RuntimeError("GCP_SA_KEY_JSON is neither JSON nor base64-encoded JSON") from None
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError("GCP_SA_KEY_JSON is not valid JSON") from None
+    if not isinstance(info, dict) or info.get("type") != "service_account":
+        raise RuntimeError('GCP_SA_KEY_JSON is not a service-account key (no "type": "service_account")')
+    return info
 
 
 def gemini_model() -> str:

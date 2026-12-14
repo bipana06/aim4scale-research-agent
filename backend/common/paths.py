@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-PROJECT_DIR = BACKEND_DIR.parent  # holds credentials/
+PROJECT_DIR = BACKEND_DIR.parent
 DATA_DIR = BACKEND_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 COUNTRIES_DIR = DATA_DIR / "countries"
