@@ -25,7 +25,7 @@ const LABELS = [
 ];
 
 const TIPS = [
-  "A first run for a country takes about 10–15 minutes. Later runs for the same country are faster, because they reuse what was already read.",
+  "A first run for a country takes about 12–15 minutes. Later runs for the same country are faster, because they reuse what was already read.",
   "Quick search is the fastest; Comprehensive looks wider but takes longer.",
   "If you already know some organizations, list them on the New research page. They're checked first.",
   "Use Additional instructions to steer the search, for example \"focus on government agencies\".",
