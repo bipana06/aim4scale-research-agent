@@ -1,0 +1,10 @@
+venv/
+**/node_modules/
+frontend/dist/
+backend/data/
+backend/.env
+*.json.key
+gen-lang-client-*.json
+credentials/
+Documents/
+.git/
